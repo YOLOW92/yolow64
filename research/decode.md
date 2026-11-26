@@ -4,20 +4,23 @@ Measurement date: 2026-11-11. This report covers the decode round after the
 encode and memory work. No decode regression was shipped: every experimental
 kernel below was measured, and the ones that did not win were reverted.
 
+The linked result files include the 2026-11-27 v0.4.0 rerun. The tables in
+this report record the 2026-11-11 campaign.
+
 Data:
 
 - [`../benchmarks/results/decode_cold_combined.csv`](../benchmarks/results/decode_cold_combined.csv):
   three-process medians for warm versus cold-buffer decode.
-- [`../benchmarks/results/8way_combined.csv`](../benchmarks/results/8way_combined.csv): recorded warm
-  eight-library decode table (the pre-decode-round snapshot).
+- [`../benchmarks/results/8way_combined.csv`](../benchmarks/results/8way_combined.csv): warm
+  eight-library results from the v0.4.0 rerun.
 - [`../benchmarks/results/8way_decode.csv`](../benchmarks/results/8way_decode.csv): six-process
   `yolow64` large-input decode medians for the final loop.
 - [`../benchmarks/results/8way_short_decode.csv`](../benchmarks/results/8way_short_decode.csv):
   six-process `yolow64` short decode medians after the exact-length fast path.
 - [`../benchmarks/results/8way_decode_all.csv`](../benchmarks/results/8way_decode_all.csv)
   and [`../benchmarks/results/8way_short_all.csv`](../benchmarks/results/8way_short_all.csv):
-  six-process medians for every library in the eight-way decode run, used by
-  the public heatmaps.
+  medians from six processes for `yolow64` and three for the other libraries,
+  used by the public heatmaps.
 - [`../benchmarks/results/decode_fair.csv`](../benchmarks/results/decode_fair.csv): full-check comparison
   of `yolow64`, Turbo-Base64 with `FULLCHECK=1`, and Turbo-Base64's default
   partial-check build (earlier snapshot).

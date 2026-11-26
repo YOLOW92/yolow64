@@ -1,6 +1,6 @@
 # Turbo-Base64 validation-build verification
 
-Measurement date: 2026-11-11. Upstream source:
+Build verification: 2026-11-11. Throughput re-measured: 2026-11-27. Upstream source:
 `d9e584363280055ba6355938a48dc3711183f50f` (2026-06-28).
 
 This note corrects an earlier description. Turbo-Base64's default AVX2 build
@@ -151,12 +151,12 @@ GB/s, median of seven internal repetitions:
 
 | Input | default direct | default dispatch | full direct | full dispatch |
 |---:|---:|---:|---:|---:|
-| 8 KiB | 26.34 | 26.89 | 20.06 | 19.49 |
-| 16 KiB | 26.41 | 26.70 | 19.68 | 19.62 |
-| 64 KiB | 26.90 | 26.76 | 19.36 | 19.38 |
-| 256 KiB | 20.80 | 20.72 | 16.76 | 16.84 |
-| 1 MiB | 20.57 | 20.67 | 16.68 | 16.76 |
-| 4 MiB | 17.01 | 17.18 | 13.89 | 14.18 |
+| 8 KiB | 26.33 | 27.01 | 19.39 | 20.23 |
+| 16 KiB | 26.60 | 26.37 | 19.75 | 19.56 |
+| 64 KiB | 26.77 | 26.29 | 19.52 | 19.15 |
+| 256 KiB | 20.83 | 20.42 | 16.17 | 16.41 |
+| 1 MiB | 20.49 | 20.74 | 16.24 | 16.42 |
+| 4 MiB | 15.93 | 14.96 | 12.40 | 13.67 |
 
 The default/full gap (about 1.35x at 8–64 KiB) matches the 4:1 check ratio.
 The earlier 26/20 GB/s pairing was therefore a partial-check versus full-check
