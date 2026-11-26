@@ -28,10 +28,6 @@
 //!    disjoint with `63` between them, `vpminub(raw, 63)` maps `66 -> 63` in
 //!    one 1-cycle `p01` instruction, eliminating both `vpcmpgtb` and `vpsubb`.
 
-#![cfg(target_os = "linux")]
-
-use std::arch::global_asm;
-
 use super::decode::{STANDARD_MEMBERSHIP, URL_MEMBERSHIP};
 
 const fn repeat16(bytes: [u8; 16]) -> [u8; 32] {
@@ -143,7 +139,7 @@ pub(super) static STD_PARAMS: DecodeAsmParams =
 
 pub(super) static URL_PARAMS: DecodeAsmParams = make_params(URL_MEMBERSHIP, ROLL_URL_SPLIT, 94);
 
-unsafe extern "C" {
+unsafe extern "sysv64" {
     /// Decode `groups` groups of 4×32B Standard Base64 blocks (`groups * 128` ->
     /// `groups * 96` bytes). Writes 4 extra bytes past `groups * 96` on the
     /// final block (caller must ensure at least 4 bytes of trailing room).
@@ -250,7 +246,7 @@ unsafe extern "C" {
     ) -> usize;
 }
 
-global_asm!(
+x86_global_asm!(
     r#"
     .macro LOAD_STD_CONSTS
     vmovdqa        0(%rcx), %ymm7
@@ -376,11 +372,7 @@ global_asm!(
     // Standard Base64 — cached 4-block loop (4-byte spill on final block)
     // Split L1/L2 (no software prefetch) vs L3/DRAM (prefetcht0) loops.
     // =========================================================================
-    .globl yolow64_decode_std4
-    .hidden yolow64_decode_std4
-    .type yolow64_decode_std4,@function
-    .p2align 5
-yolow64_decode_std4:
+    YOLOW_FN yolow64_decode_std4
     test %rdx, %rdx
     jz .Lds_done
     LOAD_STD_CONSTS
@@ -423,16 +415,12 @@ yolow64_decode_std4:
     mov $-2, %rax
     vzeroupper
     ret
-    .size yolow64_decode_std4, .-yolow64_decode_std4
+    YOLOW_END yolow64_decode_std4
 
     // =========================================================================
     // Standard Base64 — cached 4-block loop (exact output, zero spill)
     // =========================================================================
-    .globl yolow64_decode_std4_exact
-    .hidden yolow64_decode_std4_exact
-    .type yolow64_decode_std4_exact,@function
-    .p2align 5
-yolow64_decode_std4_exact:
+    YOLOW_FN yolow64_decode_std4_exact
     test %rdx, %rdx
     jz .Ldse_done
     LOAD_STD_CONSTS
@@ -478,16 +466,12 @@ yolow64_decode_std4_exact:
     mov $-2, %rax
     vzeroupper
     ret
-    .size yolow64_decode_std4_exact, .-yolow64_decode_std4_exact
+    YOLOW_END yolow64_decode_std4_exact
 
     // =========================================================================
     // Standard Base64 — non-temporal streaming 4-block loop (16B aligned, 0 spill)
     // =========================================================================
-    .globl yolow64_decode_std4_nt
-    .hidden yolow64_decode_std4_nt
-    .type yolow64_decode_std4_nt,@function
-    .p2align 5
-yolow64_decode_std4_nt:
+    YOLOW_FN yolow64_decode_std4_nt
     test %rdx, %rdx
     jz .Ldsnt_done
     LOAD_STD_CONSTS
@@ -514,16 +498,12 @@ yolow64_decode_std4_nt:
     mov $-2, %rax
     vzeroupper
     ret
-    .size yolow64_decode_std4_nt, .-yolow64_decode_std4_nt
+    YOLOW_END yolow64_decode_std4_nt
 
     // =========================================================================
     // URL-safe Base64 — cached 4-block loop (4-byte spill on final block)
     // =========================================================================
-    .globl yolow64_decode_url4
-    .hidden yolow64_decode_url4
-    .type yolow64_decode_url4,@function
-    .p2align 5
-yolow64_decode_url4:
+    YOLOW_FN yolow64_decode_url4
     test %rdx, %rdx
     jz .Ldu_done
     LOAD_URL_CONSTS
@@ -549,16 +529,12 @@ yolow64_decode_url4:
     mov $-2, %rax
     vzeroupper
     ret
-    .size yolow64_decode_url4, .-yolow64_decode_url4
+    YOLOW_END yolow64_decode_url4
 
     // =========================================================================
     // URL-safe Base64 — cached 4-block loop (exact output, zero spill)
     // =========================================================================
-    .globl yolow64_decode_url4_exact
-    .hidden yolow64_decode_url4_exact
-    .type yolow64_decode_url4_exact,@function
-    .p2align 5
-yolow64_decode_url4_exact:
+    YOLOW_FN yolow64_decode_url4_exact
     test %rdx, %rdx
     jz .Ldue_done
     LOAD_URL_CONSTS
@@ -591,16 +567,12 @@ yolow64_decode_url4_exact:
     mov $-2, %rax
     vzeroupper
     ret
-    .size yolow64_decode_url4_exact, .-yolow64_decode_url4_exact
+    YOLOW_END yolow64_decode_url4_exact
 
     // =========================================================================
     // URL-safe Base64 — non-temporal streaming 4-block loop (16B aligned, 0 spill)
     // =========================================================================
-    .globl yolow64_decode_url4_nt
-    .hidden yolow64_decode_url4_nt
-    .type yolow64_decode_url4_nt,@function
-    .p2align 5
-yolow64_decode_url4_nt:
+    YOLOW_FN yolow64_decode_url4_nt
     test %rdx, %rdx
     jz .Ldunt_done
     LOAD_URL_CONSTS
@@ -627,16 +599,12 @@ yolow64_decode_url4_nt:
     mov $-2, %rax
     vzeroupper
     ret
-    .size yolow64_decode_url4_nt, .-yolow64_decode_url4_nt
+    YOLOW_END yolow64_decode_url4_nt
 
     // =========================================================================
     // Pure AVX2 Validation — 6 vector ALU uops / 2 vpshufb per 32-byte block
     // =========================================================================
-    .globl yolow64_validate4
-    .hidden yolow64_validate4
-    .type yolow64_validate4,@function
-    .p2align 5
-yolow64_validate4:
+    YOLOW_FN yolow64_validate4
     test %rsi, %rsi
     jz .Lv_done
     vmovdqa        0(%rdx), %ymm7
@@ -690,7 +658,7 @@ yolow64_validate4:
     mov $-2, %rax
     vzeroupper
     ret
-    .size yolow64_validate4, .-yolow64_validate4
+    YOLOW_END yolow64_validate4
 
     // Decode overlapping XMM tail [60..76) for Standard MIME-76 -> bytes 45..57 (zero spill)
     .macro MIME76_STD_TAIL
@@ -759,11 +727,7 @@ yolow64_validate4:
     // Uses 2-line fused-tail YMM pairing: 2 lines (152 chars -> 114B) in only
     // 5 YMM blocks (22.8 B/block = 95% of bulk SIMD density!).
     // =========================================================================
-    .globl yolow64_decode_mime76_std
-    .hidden yolow64_decode_mime76_std
-    .type yolow64_decode_mime76_std,@function
-    .p2align 5
-yolow64_decode_mime76_std:
+    YOLOW_FN yolow64_decode_mime76_std
     xor %r9, %r9
     test %rdx, %rdx
     jz .Lm76s_ret
@@ -855,16 +819,12 @@ yolow64_decode_mime76_std:
     mov $-1, %rax
     vzeroupper
     ret
-    .size yolow64_decode_mime76_std, .-yolow64_decode_mime76_std
+    YOLOW_END yolow64_decode_mime76_std
 
     // =========================================================================
     // Single-pass zero-copy MIME-76 URL-safe decoder (76 chars + CRLF/LF -> 57B)
     // =========================================================================
-    .globl yolow64_decode_mime76_url
-    .hidden yolow64_decode_mime76_url
-    .type yolow64_decode_mime76_url,@function
-    .p2align 5
-yolow64_decode_mime76_url:
+    YOLOW_FN yolow64_decode_mime76_url
     xor %r9, %r9
     test %rdx, %rdx
     jz .Lm76u_ret
@@ -911,16 +871,12 @@ yolow64_decode_mime76_url:
     mov $-1, %rax
     vzeroupper
     ret
-    .size yolow64_decode_mime76_url, .-yolow64_decode_mime76_url
+    YOLOW_END yolow64_decode_mime76_url
 
     // =========================================================================
     // Single-pass zero-copy PEM-64 Standard decoder (64 chars + CRLF/LF -> 48B)
     // =========================================================================
-    .globl yolow64_decode_pem64_std
-    .hidden yolow64_decode_pem64_std
-    .type yolow64_decode_pem64_std,@function
-    .p2align 5
-yolow64_decode_pem64_std:
+    YOLOW_FN yolow64_decode_pem64_std
     xor %r9, %r9
     test %rdx, %rdx
     jz .Lp64s_ret
@@ -965,16 +921,12 @@ yolow64_decode_pem64_std:
     mov $-1, %rax
     vzeroupper
     ret
-    .size yolow64_decode_pem64_std, .-yolow64_decode_pem64_std
+    YOLOW_END yolow64_decode_pem64_std
 
     // =========================================================================
     // Single-pass zero-copy PEM-64 URL-safe decoder (64 chars + CRLF/LF -> 48B)
     // =========================================================================
-    .globl yolow64_decode_pem64_url
-    .hidden yolow64_decode_pem64_url
-    .type yolow64_decode_pem64_url,@function
-    .p2align 5
-yolow64_decode_pem64_url:
+    YOLOW_FN yolow64_decode_pem64_url
     xor %r9, %r9
     test %rdx, %rdx
     jz .Lp64u_ret
@@ -1019,7 +971,6 @@ yolow64_decode_pem64_url:
     mov $-1, %rax
     vzeroupper
     ret
-    .size yolow64_decode_pem64_url, .-yolow64_decode_pem64_url
-"#,
-    options(att_syntax)
+    YOLOW_END yolow64_decode_pem64_url
+"#
 );

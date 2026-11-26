@@ -1,5 +1,5 @@
-//! Base64 encoding and decoding, with runtime-dispatched AVX2 and
-//! NEON kernels and scalar fallbacks.
+//! Base64 encoding and decoding, with runtime-dispatched AVX-512
+//! (VBMI2 / VBMI / BW), AVX2 and NEON kernels and scalar fallbacks.
 //!
 //! Whitespace mode ignores exactly ASCII space, tab, carriage return and line
 //! feed. Padding is required when `padding` is true and forbidden otherwise.
@@ -23,7 +23,12 @@ mod tables;
 mod threshold_tests;
 
 #[cfg(target_arch = "x86_64")]
+#[macro_use]
+mod x86_asm;
+#[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 

@@ -1,34 +1,28 @@
 mod decode;
-#[cfg(target_os = "linux")]
 mod decode_asm;
 mod decode_short;
 mod encode;
-#[cfg(target_os = "linux")]
 mod encode_asm;
-#[cfg(test)]
-pub(crate) mod lab;
 mod whitespace;
 
-#[cfg(test)]
-pub(crate) use decode::{decode, decode_any};
-pub(crate) use decode::{decode_any_with, decode_hash4_tail44, decode_with, validate_bulk};
-#[cfg(target_os = "linux")]
-pub(crate) use decode::{decode_hash4_tail88, decode_mime_lines};
+pub(crate) use decode::{
+    decode_any_with, decode_hash4_tail44, decode_hash4_tail88, decode_mime_lines, decode_with,
+    validate_bulk,
+};
 pub(crate) use decode_short::{
     decode12, decode16, decode24, decode32, decode44, decode64, decode88, decode128, decode172,
 };
 pub(crate) use encode::{
-    encode, encode_8, encode_12, encode_16, encode_24, encode_32, encode_48, encode_64, encode_96,
-    encode_128, encode_load16, encode_unroll8_split,
+    encode_8, encode_12, encode_16, encode_24, encode_32, encode_48, encode_64, encode_96,
+    encode_128, encode_fast_asm, encode_fast_asm_nt, encode_load16,
 };
-#[cfg(target_os = "linux")]
-pub(crate) use encode::{encode_fast_asm, encode_fast_asm_nt};
 pub(crate) use whitespace::{filter_whitespace, first_special};
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
-    use super::decode::{HashParams, STD_HASH, decode_hash4};
+    use super::decode_asm::{
+        STD_PARAMS, URL_PARAMS, yolow64_decode_std4, yolow64_decode_std4_exact, yolow64_decode_url4,
+    };
     use super::encode::mulhi_epu16;
     use super::*;
     use std::arch::x86_64::*;
@@ -71,51 +65,41 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn hash4_all_a() {
-        if !std::is_x86_feature_detected!("avx2") {
-            return;
-        }
-        let encoded = [b'A'; 128];
-        // Four blocks produce 96 bytes; the last store spills four bytes, so
-        // the test buffer is one block larger and only the valid prefix is
-        // compared.
-        let mut out = [0x55u8; 128];
-        // SAFETY: AVX2 is available; four blocks produce 96 bytes.
-        let status = unsafe {
-            decode_hash4(
-                encoded.as_ptr(),
-                out.as_mut_ptr(),
-                1,
-                &STD_HASH as *const HashParams as *const u8,
-            )
-        };
-        assert_eq!(status, usize::MAX);
-        assert_eq!(&out[..96], &[0u8; 96]);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn hash4_matches_reference() {
+    fn decode_asm_std4_and_url4_match_reference() {
         use base64::Engine as _;
         if !std::is_x86_feature_detected!("avx2") {
             return;
         }
         let decoded: Vec<u8> = (0..96).map(|i| (i * 37 + 11) as u8).collect();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&decoded);
-        let mut out = [0u8; 128];
-        // SAFETY: AVX2 is available; four blocks produce 96 bytes.
+        let std_enc = base64::engine::general_purpose::STANDARD.encode(&decoded);
+        let url_enc = base64::engine::general_purpose::URL_SAFE.encode(&decoded);
+
+        // Spill variant writes 4 extra bytes past 96.
+        let mut out_spill = [0x55u8; 100];
+        // SAFETY: AVX2 is available and `out_spill` has 4 bytes of trailing room.
         let status = unsafe {
-            decode_hash4(
-                encoded.as_ptr(),
-                out.as_mut_ptr(),
-                1,
-                &STD_HASH as *const HashParams as *const u8,
-            )
+            yolow64_decode_std4(std_enc.as_ptr(), out_spill.as_mut_ptr(), 1, &STD_PARAMS)
         };
         assert_eq!(status, usize::MAX);
-        assert_eq!(&out[..96], &decoded[..]);
+        assert_eq!(&out_spill[..96], &decoded[..]);
+
+        // Exact variant writes strictly 96 bytes (canary at index 96 untouched).
+        let mut out_exact = [0xa5u8; 97];
+        // SAFETY: AVX2 is available; exact variant writes strictly 96 bytes.
+        let status = unsafe {
+            yolow64_decode_std4_exact(std_enc.as_ptr(), out_exact.as_mut_ptr(), 1, &STD_PARAMS)
+        };
+        assert_eq!(status, usize::MAX);
+        assert_eq!(&out_exact[..96], &decoded[..]);
+        assert_eq!(out_exact[96], 0xa5);
+
+        let mut out_url = [0x55u8; 100];
+        // SAFETY: AVX2 is available and `out_url` has 4 bytes of trailing room.
+        let status =
+            unsafe { yolow64_decode_url4(url_enc.as_ptr(), out_url.as_mut_ptr(), 1, &URL_PARAMS) };
+        assert_eq!(status, usize::MAX);
+        assert_eq!(&out_url[..96], &decoded[..]);
     }
 
     #[test]

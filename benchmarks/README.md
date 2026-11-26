@@ -1,6 +1,6 @@
 # Comparison method
 
-Eight implementations are measured in one process on the same inputs. A broader 22-implementation encode-only comparison is in [`../research/encode-comparison.md`](../research/encode-comparison.md); counter-level analysis (instructions, cache misses and crossover points) is in [`../research/encode-counters.md`](../research/encode-counters.md). The decode round status, cold-buffer data and rejected kernels are in [`../research/decode.md`](../research/decode.md). The 8-library suite was re-run on 2026-11-26 against `yolow64` v0.3.1.
+Eight implementations are measured in one process on the same inputs. A broader 22-implementation encode-only comparison is in [`../research/encode-comparison.md`](../research/encode-comparison.md); counter-level analysis (instructions, cache misses and crossover points) is in [`../research/encode-counters.md`](../research/encode-counters.md). The decode round status, cold-buffer data and rejected kernels are in [`../research/decode.md`](../research/decode.md). The i7-10700 8-library suite was last re-run on 2026-11-26 against `yolow64` v0.3.1. AVX-512 (Zen 5, Skylake-SP) and AMD Zen 3 results for v0.4.0 are in [`cross-arch.md`](cross-arch.md).
 
 ## Implementations
 

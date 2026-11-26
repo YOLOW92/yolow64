@@ -1050,12 +1050,15 @@ fn guard_page_no_oob_reads_or_writes() {
         }
     }
 
-    let mut in_guard = GuardedBuf::new(32 * 1024);
-    let mut out_guard = GuardedBuf::new(32 * 1024);
+    let mut in_guard = GuardedBuf::new(96 * 1024);
+    let mut out_guard = GuardedBuf::new(96 * 1024);
 
-    // Exhaustive small sizes plus 4 KiB / 8 KiB streaming boundaries.
+    // Exhaustive small sizes plus 4 KiB / 8 KiB streaming and 48 KiB prefetchw boundaries.
     let sizes: Vec<usize> = (0..=260)
-        .chain([511, 512, 513, 4095, 4096, 4097, 4100, 4119, 4120, 8192])
+        .chain([
+            511, 512, 513, 4095, 4096, 4097, 4100, 4119, 4120, 8192, 36864, 37056, 49151, 49152,
+            49153, 49344,
+        ])
         .collect();
 
     for alphabet in [Alphabet::Standard, Alphabet::UrlSafe] {

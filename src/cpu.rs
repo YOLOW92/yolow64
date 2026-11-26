@@ -1,14 +1,111 @@
 //! Runtime CPU feature detection and last-level cache sizing.
 
 #[cfg(target_arch = "x86_64")]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum X86Simd {
+    Scalar = 1,
+    Avx2 = 2,
+    Avx512Bw = 3,
+    Avx512Vbmi = 4,
+    Avx512Vbmi2 = 5,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl X86Simd {
+    #[inline]
+    fn from_raw(v: u8) -> Self {
+        match v {
+            5 => Self::Avx512Vbmi2,
+            4 => Self::Avx512Vbmi,
+            3 => Self::Avx512Bw,
+            2 => Self::Avx2,
+            _ => Self::Scalar,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+static X86_SIMD_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn detect_x86_simd_slow() -> X86Simd {
+    let level = if std::is_x86_feature_detected!("avx2") {
+        if std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("popcnt")
+        {
+            if std::is_x86_feature_detected!("avx512vbmi") {
+                if std::is_x86_feature_detected!("avx512vbmi2") {
+                    X86Simd::Avx512Vbmi2
+                } else {
+                    X86Simd::Avx512Vbmi
+                }
+            } else {
+                X86Simd::Avx512Bw
+            }
+        } else {
+            X86Simd::Avx2
+        }
+    } else {
+        X86Simd::Scalar
+    };
+    X86_SIMD_CACHE.store(level as u8, std::sync::atomic::Ordering::Relaxed);
+    level
+}
+
+/// Detect the highest supported x86-64 SIMD tier using a single relaxed atomic load.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn x86_simd() -> X86Simd {
+    let raw = X86_SIMD_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    let detected = if raw != 0 {
+        X86Simd::from_raw(raw)
+    } else {
+        detect_x86_simd_slow()
+    };
+    #[cfg(test)]
+    {
+        if FORCE_NO_AVX2.with(|forced| forced.get()) {
+            return X86Simd::Scalar;
+        }
+        let cap = FORCE_MAX_SIMD.with(|cap| cap.get());
+        if cap < detected as u8 {
+            return X86Simd::from_raw(cap);
+        }
+    }
+    detected
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn avx2_available() -> bool {
-    #[cfg(test)]
-    if FORCE_NO_AVX2.with(|forced| forced.get()) {
-        return false;
-    }
-    static DETECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DETECTED.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+    x86_simd() >= X86Simd::Avx2
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn avx512bw_available() -> bool {
+    x86_simd() >= X86Simd::Avx512Bw
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn avx512vbmi_available() -> bool {
+    x86_simd() >= X86Simd::Avx512Vbmi
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn avx512vbmi2_available() -> bool {
+    x86_simd() >= X86Simd::Avx512Vbmi2
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -27,6 +124,9 @@ thread_local! {
     /// Test-only switch used to exercise scalar fallbacks on a CPU that has
     /// AVX2. Thread-local so it cannot affect parallel tests.
     pub(crate) static FORCE_NO_AVX2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only switch used to cap the active SIMD tier (e.g. force AVX2 or
+    /// AVX-512BW on a VBMI2 CPU). Thread-local so parallel tests stay isolated.
+    pub(crate) static FORCE_MAX_SIMD: std::cell::Cell<u8> = const { std::cell::Cell::new(u8::MAX) };
     /// Test-only switch used to exercise the no-BMI2 fallback on a CPU that
     /// has BMI2. Thread-local so it cannot affect parallel tests.
     pub(crate) static FORCE_NO_BMI2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

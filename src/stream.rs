@@ -5,7 +5,9 @@ use std::mem::MaybeUninit;
 #[cfg(target_arch = "x86_64")]
 use crate::avx2;
 #[cfg(target_arch = "x86_64")]
-use crate::cpu::avx2_available;
+use crate::avx512;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::{X86Simd, x86_simd};
 use crate::{Codec, Error};
 
 #[inline]
@@ -108,7 +110,13 @@ impl Decoder {
         let special = {
             #[cfg(target_arch = "x86_64")]
             {
-                if avx2_available() {
+                let simd = x86_simd();
+                if (simd >= X86Simd::Avx512Vbmi && rest.len() >= 64)
+                    || (simd == X86Simd::Avx512Bw && rest.len() >= 512)
+                {
+                    // SAFETY: runtime detection guarantees AVX-512BW.
+                    unsafe { avx512::first_special(rest, self.codec.ignore_whitespace) }
+                } else if simd >= X86Simd::Avx2 {
                     // SAFETY: runtime detection guarantees AVX2.
                     unsafe { avx2::first_special(rest, self.codec.ignore_whitespace) }
                 } else {
@@ -205,10 +213,18 @@ impl Decoder {
                 (count, added)
             };
             #[cfg(target_arch = "x86_64")]
-            let (consumed, added) = if remaining.len() >= 64 && avx2_available() {
-                // SAFETY: runtime detection guarantees AVX2; `buf[saved_used..]`
-                // has at least 4093 bytes of space.
-                unsafe { avx2::filter_whitespace(remaining, &mut buf[saved_used..]) }
+            let (consumed, added) = if remaining.len() >= 64 {
+                let simd = x86_simd();
+                if simd >= X86Simd::Avx512Vbmi2 {
+                    // SAFETY: runtime detection guarantees AVX-512 VBMI2.
+                    unsafe { avx512::filter_whitespace_vbmi2(remaining, &mut buf[saved_used..]) }
+                } else if simd >= X86Simd::Avx2 {
+                    // SAFETY: runtime detection guarantees AVX2; `buf[saved_used..]`
+                    // has at least 4093 bytes of space.
+                    unsafe { avx2::filter_whitespace(remaining, &mut buf[saved_used..]) }
+                } else {
+                    scalar_filter(&mut buf[saved_used..])
+                }
             } else {
                 scalar_filter(&mut buf[saved_used..])
             };
@@ -222,7 +238,13 @@ impl Decoder {
             let has_eq = {
                 #[cfg(target_arch = "x86_64")]
                 {
-                    if avx2_available() {
+                    let simd = x86_simd();
+                    if (simd >= X86Simd::Avx512Vbmi && filled.len() >= 64)
+                        || (simd == X86Simd::Avx512Bw && filled.len() >= 512)
+                    {
+                        // SAFETY: runtime detection guarantees AVX-512BW.
+                        unsafe { avx512::first_special(filled, false) }.is_some()
+                    } else if simd >= X86Simd::Avx2 {
                         // SAFETY: runtime detection guarantees AVX2.
                         unsafe { avx2::first_special(filled, false) }.is_some()
                     } else {

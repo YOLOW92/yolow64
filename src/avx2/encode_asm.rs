@@ -5,10 +5,6 @@
 //! no-prefetch hot loops (`dec; jnz`), 4-block / 1-block remainders, and the
 //! final overlapping 24-byte group.
 
-#![cfg(target_os = "linux")]
-
-use std::arch::global_asm;
-
 const fn repeat4(bytes: [u8; 4]) -> [u8; 32] {
     let mut out = [0u8; 32];
     let mut i = 0;
@@ -84,7 +80,7 @@ const fn make_encode_params(url: bool) -> EncodeAsmParams {
 pub(super) static STD_ENC_PARAMS: EncodeAsmParams = make_encode_params(false);
 pub(super) static URL_ENC_PARAMS: EncodeAsmParams = make_encode_params(true);
 
-unsafe extern "C" {
+unsafe extern "sysv64" {
     /// Encode all complete 3-byte groups of `input[..len]` (`len >= 24`) using
     /// cached stores. Returns the number of input bytes consumed (`len / 3 * 3`).
     pub(super) fn yolow64_encode_avx2(
@@ -105,7 +101,7 @@ unsafe extern "C" {
     ) -> usize;
 }
 
-global_asm!(
+x86_global_asm!(
     r#"
     .macro LOAD_ENC_CONSTS
     vmovdqa   0(%rcx), %ymm8             // shifted
@@ -212,11 +208,7 @@ global_asm!(
     // Args: rdi = src, rsi = dst, rdx = len (>= 24), rcx = params
     // Returns: rax = consumed input bytes (len / 3 * 3)
     // =========================================================================
-    .globl yolow64_encode_avx2
-    .hidden yolow64_encode_avx2
-    .type yolow64_encode_avx2,@function
-    .p2align 5
-yolow64_encode_avx2:
+    YOLOW_FN yolow64_encode_avx2
     mov %rdi, %r8                        // r8 = src_orig
     LOAD_ENC_CONSTS
 
@@ -232,25 +224,11 @@ yolow64_encode_avx2:
     cmp $196, %rdx
     jb .Le_rem4
 
-    // chunks = (rdx - 4) / 192 via exact magic multiply: ((rdx-4)>>6) / 3
-    mov %rdx, %r11                       // preserve remaining len in r11
-    lea -4(%r11), %rax
-    shr $6, %rax
-    movabs $0xaaaaaaaaaaaaaaab, %r10
-    mul %r10                             // rdx = high64(rax * magic)
-    shr $1, %rdx                         // rdx = chunks (>= 1)
-    mov %rdx, %r9                        // r9 = total chunks
-
-    // Update r11 = remaining bytes after all `chunks` iterations: r11 - chunks*192
-    lea (%r9, %r9, 2), %rax              // chunks * 3
-    shl $6, %rax                         // chunks * 192
-    sub %rax, %r11
-
-    // Split prefetch prefix: prefetch while > 43 chunks (8256B) remain
-    cmp $43, %r9
-    jbe .Le_loop8_nopf
-    lea -43(%r9), %r10                   // r10 = prefetch_chunks
-    mov $43, %r9                         // r9 = remaining no-prefetch chunks
+    // Prefetch 8 KiB ahead whenever > 8448 bytes remain (keeps 8 KiB L1-hot
+    // without prefetch overhead while hiding L2/L3/DRAM latency at 16 KiB+).
+    cmp $8448, %rdx
+    jbe .Le_loop8_nopf_entry
+    sub $8448, %rdx
     .p2align 5
 .Le_loop8_pf:
     prefetcht0 8192(%rdi)
@@ -260,19 +238,25 @@ yolow64_encode_avx2:
     ENC_GROUP4 96, 128
     add $192, %rdi
     add $256, %rsi
-    dec %r10
-    jnz .Le_loop8_pf
+    .p2align 4
+    sub $192, %rdx
+    ja .Le_loop8_pf
+    add $8448, %rdx
 
+.Le_loop8_nopf_entry:
+    cmp $196, %rdx
+    jb .Le_rem4
+    sub $196, %rdx
     .p2align 5
 .Le_loop8_nopf:
     ENC_GROUP4 0, 0
     ENC_GROUP4 96, 128
     add $192, %rdi
     add $256, %rsi
-    dec %r9
-    jnz .Le_loop8_nopf
-
-    mov %r11, %rdx                       // restore remaining bytes
+    .p2align 4
+    sub $192, %rdx
+    jae .Le_loop8_nopf
+    add $196, %rdx
 
 .Le_rem4:
     cmp $100, %rdx
@@ -324,16 +308,12 @@ yolow64_encode_avx2:
     sub %r8, %rax
     vzeroupper
     ret
-    .size yolow64_encode_avx2, .-yolow64_encode_avx2
+    YOLOW_END yolow64_encode_avx2
 
     // =========================================================================
     // Streaming (NT16) AVX2 encoder — dst must be 16-byte aligned!
     // =========================================================================
-    .globl yolow64_encode_avx2_nt
-    .hidden yolow64_encode_avx2_nt
-    .type yolow64_encode_avx2_nt,@function
-    .p2align 5
-yolow64_encode_avx2_nt:
+    YOLOW_FN yolow64_encode_avx2_nt
     mov %rdi, %r8
     LOAD_ENC_CONSTS
 
@@ -350,22 +330,9 @@ yolow64_encode_avx2_nt:
     cmp $196, %rdx
     jb .Lent_rem1
 
-    mov %rdx, %r11
-    lea -4(%r11), %rax
-    shr $6, %rax
-    movabs $0xaaaaaaaaaaaaaaab, %r10
-    mul %r10
-    shr $1, %rdx
-    mov %rdx, %r9
-
-    lea (%r9, %r9, 2), %rax
-    shl $6, %rax
-    sub %rax, %r11
-
-    cmp $43, %r9
-    jbe .Lent_loop8_nopf
-    lea -43(%r9), %r10
-    mov $43, %r9
+    cmp $8448, %rdx
+    jbe .Lent_loop8_nopf_entry
+    sub $8448, %rdx
     .p2align 5
 .Lent_loop8_pf:
     prefetcht0 8192(%rdi)
@@ -375,19 +342,25 @@ yolow64_encode_avx2_nt:
     ENC_GROUP4_NT16 96, 128
     add $192, %rdi
     add $256, %rsi
-    dec %r10
-    jnz .Lent_loop8_pf
+    .p2align 4
+    sub $192, %rdx
+    ja .Lent_loop8_pf
+    add $8448, %rdx
 
+.Lent_loop8_nopf_entry:
+    cmp $196, %rdx
+    jb .Lent_rem1
+    sub $196, %rdx
     .p2align 5
 .Lent_loop8_nopf:
     ENC_GROUP4_NT16 0, 0
     ENC_GROUP4_NT16 96, 128
     add $192, %rdi
     add $256, %rsi
-    dec %r9
-    jnz .Lent_loop8_nopf
-
-    mov %r11, %rdx
+    .p2align 4
+    sub $192, %rdx
+    jae .Lent_loop8_nopf
+    add $196, %rdx
 
 .Lent_rem1:
     cmp $28, %rdx
@@ -436,7 +409,6 @@ yolow64_encode_avx2_nt:
     sub %r8, %rax
     vzeroupper
     ret
-    .size yolow64_encode_avx2_nt, .-yolow64_encode_avx2_nt
-"#,
-    options(att_syntax)
+    YOLOW_END yolow64_encode_avx2_nt
+"#
 );

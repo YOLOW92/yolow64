@@ -4,10 +4,12 @@ use std::mem::MaybeUninit;
 
 #[cfg(target_arch = "x86_64")]
 use crate::avx2;
+#[cfg(target_arch = "x86_64")]
+use crate::avx512;
 #[cfg(target_arch = "aarch64")]
 use crate::cpu::neon_available;
 #[cfg(target_arch = "x86_64")]
-use crate::cpu::{avx2_available, stream_floor};
+use crate::cpu::{X86Simd, stream_floor, x86_simd};
 #[cfg(target_arch = "aarch64")]
 use crate::neon;
 use crate::tables::{STANDARD_ALPHABET, STANDARD_PAIRS, URL_ALPHABET, URL_PAIRS};
@@ -32,15 +34,12 @@ impl Codec {
     /// This is the default in-memory policy: the output stays cacheable below
     /// the last-level-cache crossover, which is best when the caller reuses or
     /// rereads the buffer.
+    #[inline]
     pub fn encode(self, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
         #[cfg(target_arch = "x86_64")]
-        if input.len() <= 128 && avx2_available() {
-            #[cfg(test)]
-            let short_variant =
-                avx2::lab::ENCODE_VARIANT.load(std::sync::atomic::Ordering::Relaxed);
-            #[cfg(not(test))]
-            let short_variant = 0u8;
-            if short_variant != 8 {
+        if input.len() <= 128 {
+            let simd = x86_simd();
+            if simd >= X86Simd::Avx2 {
                 let len = match input.len() {
                     8 if self.padding => 12,
                     12 => 16,
@@ -57,21 +56,38 @@ impl Codec {
                     if output.len() < len {
                         return Err(Error::OutputTooSmall);
                     }
-                    // SAFETY: AVX2 was detected above and output length was checked.
-                    unsafe {
-                        let out = maybe_uninit_slice(output);
-                        match input.len() {
-                            8 => avx2::encode_8(input, out, self.alphabet),
-                            12 => avx2::encode_12(input, out, self.alphabet),
-                            16 => avx2::encode_16(input, out, self.alphabet),
-                            24 => avx2::encode_24(input, out, self.alphabet),
-                            32 => avx2::encode_32(input, out, self.alphabet),
-                            48 => avx2::encode_48(input, out, self.alphabet),
-                            64 => avx2::encode_64(input, out, self.alphabet),
-                            96 => avx2::encode_96(input, out, self.alphabet),
-                            _ => avx2::encode_128(input, out, self.alphabet),
-                        }
-                    };
+                    let out = maybe_uninit_slice(output);
+                    if simd >= X86Simd::Avx512Vbmi {
+                        // SAFETY: AVX-512 VBMI detected above and output length checked.
+                        unsafe {
+                            match input.len() {
+                                8 => avx512::encode_8(input, out, self.alphabet),
+                                12 => avx512::encode_12(input, out, self.alphabet),
+                                16 => avx512::encode_16(input, out, self.alphabet),
+                                24 => avx512::encode_24(input, out, self.alphabet),
+                                32 => avx512::encode_32(input, out, self.alphabet),
+                                48 => avx512::encode_48(input, out, self.alphabet),
+                                64 => avx512::encode_64(input, out, self.alphabet),
+                                96 => avx512::encode_96(input, out, self.alphabet),
+                                _ => avx512::encode_128(input, out, self.alphabet),
+                            }
+                        };
+                    } else {
+                        // SAFETY: AVX2 detected above and output length checked.
+                        unsafe {
+                            match input.len() {
+                                8 => avx2::encode_8(input, out, self.alphabet),
+                                12 => avx2::encode_12(input, out, self.alphabet),
+                                16 => avx2::encode_16(input, out, self.alphabet),
+                                24 => avx2::encode_24(input, out, self.alphabet),
+                                32 => avx2::encode_32(input, out, self.alphabet),
+                                48 => avx2::encode_48(input, out, self.alphabet),
+                                64 => avx2::encode_64(input, out, self.alphabet),
+                                96 => avx2::encode_96(input, out, self.alphabet),
+                                _ => avx2::encode_128(input, out, self.alphabet),
+                            }
+                        };
+                    }
                     return Ok(len);
                 }
             }
@@ -152,6 +168,7 @@ impl Codec {
         Ok(())
     }
 
+    #[inline]
     pub(crate) fn encode_uninit_with(
         self,
         input: &[u8],
@@ -167,13 +184,72 @@ impl Codec {
         let mut out = 0;
         let mut start = 0;
         #[cfg(target_arch = "x86_64")]
-        if (12..24).contains(&input.len()) && avx2_available() {
-            #[cfg(test)]
-            let short_variant =
-                avx2::lab::ENCODE_VARIANT.load(std::sync::atomic::Ordering::Relaxed);
-            #[cfg(not(test))]
-            let short_variant = 0u8;
-            if input.len() == 16 && self.padding && short_variant != 8 {
+        let simd = x86_simd();
+        #[cfg(target_arch = "x86_64")]
+        if simd >= X86Simd::Avx512Vbmi && !input.is_empty() {
+            if input.len() <= 48 {
+                // SAFETY: AVX-512 VBMI detected above, 1 <= len <= 48, exact output len checked.
+                unsafe { avx512::encode_up_to_48(input, output, self.alphabet, self.padding) };
+                return Ok(len);
+            }
+            let use_nt = ((streaming && input.len() >= 4096)
+                || (input.len() >= 65536 && input.len() >= stream_floor()))
+                && (output.as_mut_ptr() as usize).is_multiple_of(16);
+            // SAFETY: AVX-512 VBMI detected above, input.len() > 48, alignment checked for NT.
+            // Both kernels encode the entire input including any 1..2-byte tail and padding.
+            let written = if use_nt {
+                unsafe { avx512::encode_vbmi_asm_nt(input, output, self.alphabet, self.padding) }
+            } else {
+                unsafe { avx512::encode_vbmi_asm(input, output, self.alphabet, self.padding) }
+            };
+            debug_assert_eq!(written, len);
+            return Ok(written);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if simd == X86Simd::Avx512Bw && input.len() >= 512 {
+            // Skylake-SP / Cascade Lake (AVX-512 BW/VL without VBMI): measured
+            // +25%..+53% over AVX2 for bulk inputs (>= 512B), while staying on
+            // AVX2 below 512B avoids 512-bit power-license hysteresis on short calls.
+            let use_nt = ((streaming && input.len() >= 4096)
+                || (input.len() >= 65536 && input.len() >= stream_floor()))
+                && (output.as_mut_ptr() as usize).is_multiple_of(16);
+            // SAFETY: AVX-512 BW/VL detected above, input.len() >= 512, alignment checked for NT.
+            start = if use_nt {
+                unsafe { avx512::encode_bw_asm_nt(input, output, self.alphabet) }
+            } else {
+                unsafe { avx512::encode_bw_asm(input, output, self.alphabet) }
+            };
+            let rem = input.len() - start;
+            if rem == 0 {
+                return Ok(len);
+            }
+            let table = match self.alphabet {
+                Alphabet::Standard => STANDARD_ALPHABET,
+                Alphabet::UrlSafe => URL_ALPHABET,
+            };
+            let tail_out = if self.padding { 4 } else { rem + 1 };
+            let out_pos = len - tail_out;
+            let a = input[start];
+            output[out_pos].write(table[(a >> 2) as usize]);
+            if rem == 2 {
+                let b = input[start + 1];
+                output[out_pos + 1].write(table[((a & 3) << 4 | b >> 4) as usize]);
+                output[out_pos + 2].write(table[((b & 15) << 2) as usize]);
+                if self.padding {
+                    output[out_pos + 3].write(b'=');
+                }
+            } else {
+                output[out_pos + 1].write(table[((a & 3) << 4) as usize]);
+                if self.padding {
+                    output[out_pos + 2].write(b'=');
+                    output[out_pos + 3].write(b'=');
+                }
+            }
+            return Ok(len);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if (12..24).contains(&input.len()) && simd >= X86Simd::Avx2 {
+            if input.len() == 16 && self.padding {
                 // SAFETY: runtime detection guarantees AVX2; padded 16-byte
                 // input has exactly 24 output bytes, checked above.
                 unsafe { avx2::encode_16(input, output, self.alphabet) };
@@ -189,68 +265,52 @@ impl Codec {
             }
         }
         #[cfg(target_arch = "x86_64")]
-        if input.len() >= 24 && avx2_available() {
+        if input.len() >= 24 && simd >= X86Simd::Avx2 {
             // SAFETY: runtime detection guarantees AVX2 and `output` has the
             // exact required encoded length checked above. The two-load kernel
             // avoids cache-line-crossing 32-byte loads on short inputs; the
-            // single-load kernel has fewer uops for larger inputs.
-            #[cfg(test)]
-            let variant = avx2::lab::ENCODE_VARIANT.load(std::sync::atomic::Ordering::Relaxed);
-            #[cfg(not(test))]
-            let variant = 0u8;
-            start = match variant {
-                1 => unsafe { avx2::encode(input, output, self.alphabet) },
-                #[cfg(test)]
-                2 => unsafe { avx2::lab::encode_unroll8_seq(input, output, self.alphabet) },
-                #[cfg(test)]
-                3 => unsafe { avx2::lab::encode_countloop(input, output, self.alphabet) },
-                4 => unsafe { avx2::encode_load16(input, output, self.alphabet) },
-                5 => unsafe { avx2::encode_unroll8_split::<0>(input, output, self.alphabet) },
-                #[cfg(test)]
-                6 => {
-                    debug_assert_eq!(output.as_mut_ptr() as usize % 32, 0);
-                    unsafe { avx2::encode_unroll8_split::<1>(input, output, self.alphabet) }
-                }
-                #[cfg(test)]
-                7 => {
-                    debug_assert_eq!(output.as_mut_ptr() as usize % 16, 0);
-                    unsafe { avx2::encode_unroll8_split::<2>(input, output, self.alphabet) }
-                }
-                _ => {
-                    if input.len() <= 96 {
-                        unsafe { avx2::encode_load16(input, output, self.alphabet) }
-                    } else if input.len() >= 4096
-                        && (streaming || input.len() >= stream_floor())
-                        && (output.as_mut_ptr() as usize).is_multiple_of(16)
-                    {
-                        // SAFETY: AVX2 is available and `output` is 16-byte aligned.
-                        #[cfg(target_os = "linux")]
-                        {
-                            unsafe { avx2::encode_fast_asm_nt(input, output, self.alphabet) }
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        {
-                            unsafe { avx2::encode_unroll8_split::<2>(input, output, self.alphabet) }
-                        }
-                    } else {
-                        // SAFETY: AVX2 is available and `input.len() >= 24`.
-                        #[cfg(target_os = "linux")]
-                        {
-                            unsafe { avx2::encode_fast_asm(input, output, self.alphabet) }
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        {
-                            if input.len() >= 4096 {
-                                unsafe {
-                                    avx2::encode_unroll8_split::<0>(input, output, self.alphabet)
-                                }
-                            } else {
-                                unsafe { avx2::encode(input, output, self.alphabet) }
-                            }
-                        }
+            // hand-scheduled assembly kernels handle larger inputs.
+            start = if input.len() <= 96 {
+                unsafe { avx2::encode_load16(input, output, self.alphabet) }
+            } else if ((streaming && input.len() >= 4096)
+                || (input.len() >= 65536 && input.len() >= stream_floor()))
+                && (output.as_mut_ptr() as usize).is_multiple_of(16)
+            {
+                // SAFETY: AVX2 is available and `output` is 16-byte aligned.
+                unsafe { avx2::encode_fast_asm_nt(input, output, self.alphabet) }
+            } else {
+                // SAFETY: AVX2 is available and `input.len() >= 24`.
+                unsafe { avx2::encode_fast_asm(input, output, self.alphabet) }
+            };
+            let rem = input.len() - start;
+            if rem == 0 {
+                return Ok(len);
+            }
+            if rem < 3 {
+                let table = match self.alphabet {
+                    Alphabet::Standard => STANDARD_ALPHABET,
+                    Alphabet::UrlSafe => URL_ALPHABET,
+                };
+                let tail_out = if self.padding { 4 } else { rem + 1 };
+                let out_pos = len - tail_out;
+                let a = input[start];
+                output[out_pos].write(table[(a >> 2) as usize]);
+                if rem == 2 {
+                    let b = input[start + 1];
+                    output[out_pos + 1].write(table[((a & 3) << 4 | b >> 4) as usize]);
+                    output[out_pos + 2].write(table[((b & 15) << 2) as usize]);
+                    if self.padding {
+                        output[out_pos + 3].write(b'=');
+                    }
+                } else {
+                    output[out_pos + 1].write(table[((a & 3) << 4) as usize]);
+                    if self.padding {
+                        output[out_pos + 2].write(b'=');
+                        output[out_pos + 3].write(b'=');
                     }
                 }
-            };
+                return Ok(len);
+            }
             out = start / 3 * 4;
         }
         #[cfg(target_arch = "aarch64")]

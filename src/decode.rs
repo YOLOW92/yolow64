@@ -5,9 +5,11 @@ use std::mem::MaybeUninit;
 #[cfg(target_arch = "x86_64")]
 use crate::avx2;
 #[cfg(target_arch = "x86_64")]
-use crate::cpu::avx2_available;
+use crate::avx512;
 #[cfg(target_arch = "aarch64")]
 use crate::cpu::neon_available;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::{X86Simd, x86_simd};
 #[cfg(target_arch = "aarch64")]
 use crate::neon;
 use crate::tables::{STANDARD_DECODE_TABLE, URL_DECODE_TABLE};
@@ -66,47 +68,69 @@ impl Codec {
     /// Validate input and return its exact decoded length.
     pub fn validate(self, input: &[u8]) -> Result<usize, Error> {
         #[cfg(target_arch = "x86_64")]
-        if !self.ignore_whitespace && input.len() >= 32 && avx2_available() {
-            let mut end = input.len();
-            let mut pads = 0usize;
-            while end > 0 && pads < 2 && input[end - 1] == b'=' {
-                pads += 1;
-                end -= 1;
-            }
-            let shape_ok = if self.padding {
-                input.len().is_multiple_of(4) && matches!((end % 4, pads), (0, 0) | (2, 2) | (3, 1))
-            } else {
-                pads == 0 && end % 4 != 1
-            };
-            if shape_ok {
-                let bulk = end / 32 * 32;
-                // SAFETY: AVX2 was detected above and `bulk <= end <= input.len()`.
-                if bulk == 0 || unsafe { avx2::validate_bulk(&input[..bulk], self.alphabet) } {
-                    let table = match self.alphabet {
-                        Alphabet::Standard => &STANDARD_DECODE_TABLE,
-                        Alphabet::UrlSafe => &URL_DECODE_TABLE,
-                    };
-                    let mut ok = true;
-                    let mut last = 0u8;
-                    for &b in &input[bulk..end] {
-                        let v = table[b as usize];
-                        if v == 0xff {
-                            ok = false;
-                            break;
-                        }
-                        last = v;
-                    }
-                    let rem = end % 4;
-                    if ok && !((rem == 2 && last & 15 != 0) || (rem == 3 && last & 3 != 0)) {
-                        return Ok(end / 4 * 3
-                            + match rem {
-                                2 => 1,
-                                3 => 2,
-                                _ => 0,
-                            });
-                    }
+        if !self.ignore_whitespace && input.len() >= 32 {
+            let simd = x86_simd();
+            if simd >= X86Simd::Avx2 {
+                let mut end = input.len();
+                let mut pads = 0usize;
+                while end > 0 && pads < 2 && input[end - 1] == b'=' {
+                    pads += 1;
+                    end -= 1;
                 }
-                return self.validate_scalar(input);
+                let shape_ok = if self.padding {
+                    input.len().is_multiple_of(4)
+                        && matches!((end % 4, pads), (0, 0) | (2, 2) | (3, 1))
+                } else {
+                    pads == 0 && end % 4 != 1
+                };
+                if shape_ok {
+                    let (bulk, bulk_ok) = if simd >= X86Simd::Avx512Vbmi && end >= 64 {
+                        let b = end / 64 * 64;
+                        // SAFETY: AVX-512 VBMI detected above and `b <= end <= input.len()`.
+                        (b, unsafe {
+                            avx512::validate_vbmi_bulk(&input[..b], self.alphabet)
+                        })
+                    } else if simd == X86Simd::Avx512Bw && end >= 512 {
+                        let b = end / 256 * 256;
+                        // SAFETY: AVX-512 BW/VL detected above and `b <= end <= input.len()`.
+                        (b, unsafe {
+                            avx512::validate_bw_bulk(&input[..b], self.alphabet)
+                        })
+                    } else {
+                        let b = end / 32 * 32;
+                        // SAFETY: AVX2 detected above and `b <= end <= input.len()`.
+                        (
+                            b,
+                            b == 0 || unsafe { avx2::validate_bulk(&input[..b], self.alphabet) },
+                        )
+                    };
+                    if bulk_ok {
+                        let table = match self.alphabet {
+                            Alphabet::Standard => &STANDARD_DECODE_TABLE,
+                            Alphabet::UrlSafe => &URL_DECODE_TABLE,
+                        };
+                        let mut ok = true;
+                        let mut last = 0u8;
+                        for &b in &input[bulk..end] {
+                            let v = table[b as usize];
+                            if v == 0xff {
+                                ok = false;
+                                break;
+                            }
+                            last = v;
+                        }
+                        let rem = end % 4;
+                        if ok && !((rem == 2 && last & 15 != 0) || (rem == 3 && last & 3 != 0)) {
+                            return Ok(end / 4 * 3
+                                + match rem {
+                                    2 => 1,
+                                    3 => 2,
+                                    _ => 0,
+                                });
+                        }
+                    }
+                    return self.validate_scalar(input);
+                }
             }
         }
         self.validate_scalar(input)
@@ -171,93 +195,149 @@ impl Codec {
     #[inline]
     pub fn decode(self, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
         #[cfg(target_arch = "x86_64")]
-        if self.padding && !self.ignore_whitespace && avx2_available() && input.len() >= 12 {
-            let out = maybe_uninit_slice(output);
-            match input.len() {
-                12 if input[11] == b'=' && input[10] != b'=' => {
-                    // SAFETY: AVX2 is available and trailing padding was checked.
-                    return unsafe { avx2::decode12(input, out, self.alphabet) };
-                }
-                16 if !input[12..].contains(&b'=') => {
-                    if out.len() < 12 {
-                        return Err(Error::OutputTooSmall);
+        if self.padding && !self.ignore_whitespace && input.len() >= 12 {
+            let simd = x86_simd();
+            if simd >= X86Simd::Avx512Vbmi {
+                let out = maybe_uninit_slice(output);
+                match input.len() {
+                    12 if input[11] == b'=' && input[10] != b'=' => {
+                        // SAFETY: AVX-512 VBMI detected and trailing padding checked.
+                        return unsafe { avx512::decode12(input, out, self.alphabet) };
                     }
-                    let head: &[u8; 16] = input.try_into().unwrap();
-                    // SAFETY: AVX2 detected; input is one 16-byte block.
-                    return unsafe { avx2::decode16(head, &mut out[..12], self.alphabet) }
-                        .map(|()| 12)
+                    16 if input[15] != b'=' => {
+                        // SAFETY: AVX-512 VBMI detected; 16-byte input.
+                        return unsafe { avx512::decode16(input, out, self.alphabet) };
+                    }
+                    24 if input[22..24] == *b"==" => {
+                        // SAFETY: AVX-512 VBMI detected and trailing padding checked.
+                        return unsafe { avx512::decode24(input, out, self.alphabet) };
+                    }
+                    32 if input[31] != b'=' => {
+                        // SAFETY: AVX-512 VBMI detected; 32-byte input.
+                        return unsafe { avx512::decode32(input, out, self.alphabet) };
+                    }
+                    44 if input[43] == b'=' && input[42] != b'=' => {
+                        // SAFETY: AVX-512 VBMI detected and trailing padding checked.
+                        return unsafe { avx512::decode44(input, out, self.alphabet) };
+                    }
+                    64 if input[63] != b'=' => {
+                        // SAFETY: AVX-512 VBMI detected; 64-byte input.
+                        return unsafe { avx512::decode64(input, out, self.alphabet) };
+                    }
+                    88 if input[86..88] == *b"==" => {
+                        // SAFETY: AVX-512 VBMI detected and trailing padding checked.
+                        return unsafe { avx512::decode88(input, out, self.alphabet) };
+                    }
+                    128 if input[127] != b'=' => {
+                        // SAFETY: AVX-512 VBMI detected; 128-byte input.
+                        return unsafe { avx512::decode128(input, out, self.alphabet) };
+                    }
+                    172 if input[171] == b'=' && input[170] != b'=' => {
+                        // SAFETY: AVX-512 VBMI detected and trailing padding checked.
+                        return unsafe { avx512::decode172(input, out, self.alphabet) };
+                    }
+                    n if n >= 64 && n.is_multiple_of(64) && input[n - 1] != b'=' => {
+                        let len = n / 4 * 3;
+                        if out.len() < len {
+                            return Err(Error::OutputTooSmall);
+                        }
+                        // SAFETY: AVX-512 VBMI detected; input is a multiple of 64 bytes.
+                        return unsafe {
+                            avx512::decode_vbmi_any_with(
+                                input,
+                                &mut out[..len],
+                                self.alphabet,
+                                false,
+                            )
+                        }
+                        .map(|_| len)
                         .map_err(|offset| self.simd_error(input, offset));
-                }
-                24 if input[22..24] == *b"==" => {
-                    // SAFETY: AVX2 is available and trailing padding was checked.
-                    return unsafe { avx2::decode24(input, out, self.alphabet) };
-                }
-                32 if !input[28..].contains(&b'=') => {
-                    if out.len() < 24 {
-                        return Err(Error::OutputTooSmall);
                     }
-                    // SAFETY: AVX2 detected; input is one 32-byte block.
-                    return unsafe { avx2::decode32(input, &mut out[..24], self.alphabet) }
-                        .map(|()| 24)
+                    n if n >= 64 => {
+                        return self.decode_strict_avx512_vbmi_with(input, out, false);
+                    }
+                    n if n >= 32 => {
+                        return self.decode_strict_avx2_with(input, out, false);
+                    }
+                    _ => {}
+                }
+            } else if simd >= X86Simd::Avx2 {
+                let out = maybe_uninit_slice(output);
+                match input.len() {
+                    12 if input[11] == b'=' && input[10] != b'=' => {
+                        // SAFETY: AVX2 is available and trailing padding was checked.
+                        return unsafe { avx2::decode12(input, out, self.alphabet) };
+                    }
+                    16 if input[15] != b'=' => {
+                        // SAFETY: AVX2 detected; input is one 16-byte block.
+                        return unsafe { avx2::decode16(input, out, self.alphabet) };
+                    }
+                    24 if input[22..24] == *b"==" => {
+                        // SAFETY: AVX2 is available and trailing padding was checked.
+                        return unsafe { avx2::decode24(input, out, self.alphabet) };
+                    }
+                    32 if input[31] != b'=' => {
+                        // SAFETY: AVX2 detected; input is one 32-byte block.
+                        return unsafe { avx2::decode32(input, out, self.alphabet) };
+                    }
+                    44 if input[43] == b'=' && input[42] != b'=' => {
+                        // SAFETY: AVX2 is available and trailing padding was checked.
+                        return unsafe { avx2::decode44(input, out, self.alphabet) };
+                    }
+                    64 if input[63] != b'=' => {
+                        // SAFETY: AVX2 detected; input is two 32-byte blocks.
+                        return unsafe { avx2::decode64(input, out, self.alphabet) };
+                    }
+                    88 if input[86..88] == *b"==" => {
+                        // SAFETY: AVX2 is available and trailing padding was checked.
+                        return unsafe { avx2::decode88(input, out, self.alphabet) };
+                    }
+                    128 if input[127] != b'=' => {
+                        // SAFETY: AVX2 detected; input is four 32-byte blocks.
+                        return unsafe { avx2::decode128(input, out, self.alphabet) };
+                    }
+                    172 if input[171] == b'=' && input[170] != b'=' => {
+                        // SAFETY: AVX2 is available and trailing padding was checked.
+                        return unsafe { avx2::decode172(input, out, self.alphabet) };
+                    }
+                    n if n >= 512 && simd == X86Simd::Avx512Bw => {
+                        return self.decode_strict_avx512_bw_with(input, out, false);
+                    }
+                    n if n.is_multiple_of(32) && input[n - 1] != b'=' => {
+                        let len = n / 4 * 3;
+                        if out.len() < len {
+                            return Err(Error::OutputTooSmall);
+                        }
+                        // SAFETY: AVX2 detected; input is a multiple of 32 bytes.
+                        return unsafe {
+                            avx2::decode_with(input, &mut out[..len], self.alphabet, false)
+                        }
+                        .map(|_| len)
                         .map_err(|offset| self.simd_error(input, offset));
-                }
-                44 if input[43] == b'=' && input[42] != b'=' => {
-                    // SAFETY: AVX2 is available and trailing padding was checked.
-                    return unsafe { avx2::decode44(input, out, self.alphabet) };
-                }
-                64 if !input[60..].contains(&b'=') => {
-                    if out.len() < 48 {
-                        return Err(Error::OutputTooSmall);
                     }
-                    // SAFETY: AVX2 detected; input is two 32-byte blocks.
-                    return unsafe { avx2::decode64(input, &mut out[..48], self.alphabet) }
-                        .map(|()| 48)
-                        .map_err(|offset| self.simd_error(input, offset));
-                }
-                88 if input[86..88] == *b"==" => {
-                    // SAFETY: AVX2 is available and trailing padding was checked.
-                    return unsafe { avx2::decode88(input, out, self.alphabet) };
-                }
-                128 if !input[124..].contains(&b'=') => {
-                    if out.len() < 96 {
-                        return Err(Error::OutputTooSmall);
+                    n if n >= 300
+                        && n % 128 == 44
+                        && input[n - 1] == b'='
+                        && input[n - 2] != b'=' =>
+                    {
+                        // SAFETY: AVX2 is available and trailing padding was checked.
+                        return unsafe {
+                            avx2::decode_hash4_tail44(input, out, self.alphabet, false)
+                        };
                     }
-                    // SAFETY: AVX2 detected; input is four 32-byte blocks.
-                    return unsafe { avx2::decode128(input, &mut out[..96], self.alphabet) }
-                        .map(|()| 96)
-                        .map_err(|offset| self.simd_error(input, offset));
-                }
-                172 if input[171] == b'=' && input[170] != b'=' => {
-                    // SAFETY: AVX2 is available and trailing padding was checked.
-                    return unsafe { avx2::decode172(input, out, self.alphabet) };
-                }
-                n if n.is_multiple_of(32) && !input[n - 4..].contains(&b'=') => {
-                    let len = n / 4 * 3;
-                    if out.len() < len {
-                        return Err(Error::OutputTooSmall);
+                    n if n >= 216 && n % 128 == 88 && input[n - 2..] == *b"==" => {
+                        // SAFETY: AVX2 is available and trailing padding was checked.
+                        return unsafe {
+                            avx2::decode_hash4_tail88(input, out, self.alphabet, false)
+                        };
                     }
-                    // SAFETY: AVX2 detected; input is a multiple of 32 bytes.
-                    return unsafe {
-                        avx2::decode_with(input, &mut out[..len], self.alphabet, false)
+                    n if n >= 32 => {
+                        // Bypass `decode_uninit_with` so arbitrary non-pow2 lengths
+                        // avoid repeating the whitespace/short dispatch checks.
+                        return self.decode_strict_avx2_with(input, out, false);
                     }
-                    .map(|_| len)
-                    .map_err(|offset| self.simd_error(input, offset));
+                    _ => {}
                 }
-                n if n >= 300 && n % 128 == 44 && input[n - 1] == b'=' && input[n - 2] != b'=' => {
-                    // SAFETY: AVX2 is available and trailing padding was checked.
-                    return unsafe { avx2::decode_hash4_tail44(input, out, self.alphabet, false) };
-                }
-                #[cfg(target_os = "linux")]
-                n if n >= 216 && n % 128 == 88 && input[n - 2..] == *b"==" => {
-                    // SAFETY: AVX2 is available and trailing padding was checked.
-                    return unsafe { avx2::decode_hash4_tail88(input, out, self.alphabet, false) };
-                }
-                n if n >= 32 => {
-                    // Bypass `decode_uninit_with` so arbitrary non-pow2 lengths
-                    // avoid repeating the whitespace/short dispatch checks.
-                    return self.decode_strict_avx2_with(input, out, false);
-                }
-                _ => {}
             }
         }
         self.decode_uninit_with(input, maybe_uninit_slice(output), false)
@@ -265,10 +345,10 @@ impl Codec {
 
     /// Decode for a one-shot consumer such as a file, socket or decompressor.
     ///
-    /// From 4 KiB upward this uses non-temporal stores on Linux x86-64 AVX2
-    /// when the output is 16-byte aligned and whitespace-free, so the output is
-    /// written once without a read-for-ownership. Use [`Codec::decode`] instead
-    /// when the same output buffer is reused or immediately reread from cache.
+    /// From 4 KiB upward this uses non-temporal stores on x86-64 AVX2 / AVX-512 when the
+    /// output is 16-byte aligned and whitespace-free, so the output is written
+    /// once without a read-for-ownership. Use [`Codec::decode`] instead when
+    /// the same output buffer is reused or immediately reread from cache.
     pub fn decode_streaming(self, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
         self.decode_uninit_with(input, maybe_uninit_slice(output), true)
     }
@@ -304,66 +384,110 @@ impl Codec {
             return self.decode_whitespace(input, output);
         }
         #[cfg(target_arch = "x86_64")]
-        if !self.ignore_whitespace && self.padding && input.len() >= 12 && avx2_available() {
-            match input.len() {
-                12 if input[11] == b'=' && input[10] != b'=' => {
-                    // SAFETY: AVX2 was detected above.
-                    return unsafe { avx2::decode12(input, output, self.alphabet) };
+        let simd = x86_simd();
+        #[cfg(target_arch = "x86_64")]
+        if !self.ignore_whitespace && self.padding && input.len() >= 12 && simd >= X86Simd::Avx2 {
+            if simd >= X86Simd::Avx512Vbmi {
+                match input.len() {
+                    12 if input[11] == b'=' && input[10] != b'=' => {
+                        return unsafe { avx512::decode12(input, output, self.alphabet) };
+                    }
+                    24 if input[22..24] == *b"==" => {
+                        return unsafe { avx512::decode24(input, output, self.alphabet) };
+                    }
+                    44 if input[43] == b'=' && input[42] != b'=' => {
+                        return unsafe { avx512::decode44(input, output, self.alphabet) };
+                    }
+                    88 if input[86..88] == *b"==" => {
+                        return unsafe { avx512::decode88(input, output, self.alphabet) };
+                    }
+                    172 if input[171] == b'=' && input[170] != b'=' => {
+                        return unsafe { avx512::decode172(input, output, self.alphabet) };
+                    }
+                    _ => {}
                 }
-                24 if input[22..24] == *b"==" => {
-                    // SAFETY: AVX2 was detected above.
-                    return unsafe { avx2::decode24(input, output, self.alphabet) };
+            } else {
+                match input.len() {
+                    12 if input[11] == b'=' && input[10] != b'=' => {
+                        // SAFETY: AVX2 was detected above.
+                        return unsafe { avx2::decode12(input, output, self.alphabet) };
+                    }
+                    24 if input[22..24] == *b"==" => {
+                        // SAFETY: AVX2 was detected above.
+                        return unsafe { avx2::decode24(input, output, self.alphabet) };
+                    }
+                    44 if input[43] == b'=' && input[42] != b'=' => {
+                        // SAFETY: AVX2 was detected above.
+                        return unsafe { avx2::decode44(input, output, self.alphabet) };
+                    }
+                    88 if input[86..88] == *b"==" => {
+                        // SAFETY: AVX2 was detected above.
+                        return unsafe { avx2::decode88(input, output, self.alphabet) };
+                    }
+                    172 if input[171] == b'=' && input[170] != b'=' => {
+                        // SAFETY: AVX2 was detected above.
+                        return unsafe { avx2::decode172(input, output, self.alphabet) };
+                    }
+                    n if (simd == X86Simd::Avx2 || n < 512)
+                        && n >= 300
+                        && n % 128 == 44
+                        && input[n - 1] == b'='
+                        && input[n - 2] != b'=' =>
+                    {
+                        // SAFETY: AVX2 was detected above.
+                        return unsafe {
+                            avx2::decode_hash4_tail44(input, output, self.alphabet, streaming)
+                        };
+                    }
+                    n if (simd == X86Simd::Avx2 || n < 512)
+                        && n >= 216
+                        && n % 128 == 88
+                        && input[n - 2..] == *b"==" =>
+                    {
+                        // SAFETY: AVX2 was detected above.
+                        return unsafe {
+                            avx2::decode_hash4_tail88(input, output, self.alphabet, streaming)
+                        };
+                    }
+                    _ => {}
                 }
-                44 if input[43] == b'=' && input[42] != b'=' => {
-                    // SAFETY: AVX2 was detected above.
-                    return unsafe { avx2::decode44(input, output, self.alphabet) };
-                }
-                88 if input[86..88] == *b"==" => {
-                    // SAFETY: AVX2 was detected above.
-                    return unsafe { avx2::decode88(input, output, self.alphabet) };
-                }
-                172 if input[171] == b'=' && input[170] != b'=' => {
-                    // SAFETY: AVX2 was detected above.
-                    return unsafe { avx2::decode172(input, output, self.alphabet) };
-                }
-                n if n >= 300 && n % 128 == 44 && input[n - 1] == b'=' && input[n - 2] != b'=' => {
-                    // SAFETY: AVX2 was detected above.
-                    return unsafe {
-                        avx2::decode_hash4_tail44(input, output, self.alphabet, streaming)
-                    };
-                }
-                #[cfg(target_os = "linux")]
-                n if n >= 216 && n % 128 == 88 && input[n - 2..] == *b"==" => {
-                    // SAFETY: AVX2 was detected above.
-                    return unsafe {
-                        avx2::decode_hash4_tail88(input, output, self.alphabet, streaming)
-                    };
-                }
-                _ => {}
             }
         }
         #[cfg(target_arch = "x86_64")]
-        if !self.ignore_whitespace && (input.len() == 16 || input.len() >= 32) && avx2_available() {
+        if !self.ignore_whitespace && input.len() >= 64 && simd >= X86Simd::Avx512Vbmi {
+            return self.decode_strict_avx512_vbmi_with(input, output, streaming);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if !self.ignore_whitespace && input.len() >= 512 && simd == X86Simd::Avx512Bw {
+            return self.decode_strict_avx512_bw_with(input, output, streaming);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if !self.ignore_whitespace
+            && (input.len() == 16 || input.len() >= 32)
+            && simd >= X86Simd::Avx2
+        {
             return self.decode_strict_avx2_with(input, output, streaming);
         }
         #[cfg(target_arch = "x86_64")]
-        if input.len() >= 32 && avx2_available() {
+        if input.len() >= 32 && simd >= X86Simd::Avx2 {
             // Rule 2: a block can include the final quartet only when it has
             // no padding. Otherwise leave that quartet to the scalar tail.
             let padded = input.len() >= 2 && input[input.len() - 2..].contains(&b'=');
             let tail = if padded { 4 } else { 0 };
-            let bulk_len = input.len().saturating_sub(tail) / 32 * 32;
-            if bulk_len < 32 {
+            let use_vbmi = simd >= X86Simd::Avx512Vbmi && input.len().saturating_sub(tail) >= 64;
+            let unit = if use_vbmi { 64 } else { 32 };
+            let bulk_len = input.len().saturating_sub(tail) / unit * unit;
+            if bulk_len < unit {
                 return if self.ignore_whitespace {
                     self.decode_whitespace(input, output)
                 } else {
                     self.decode_short(input, output)
                 };
             }
-            // Decode the at most 35-byte tail once into a small scratch area.
+            // Decode the at most 67-byte tail once into a small scratch area.
             // This doubles as validation and avoids a separate length pass;
             // errors keep their original byte offsets.
-            let mut scratch = [MaybeUninit::<u8>::uninit(); 32];
+            let mut scratch = [MaybeUninit::<u8>::uninit(); 64];
             let tail = if self.ignore_whitespace {
                 self.decode_whitespace(&input[bulk_len..], &mut scratch)
             } else {
@@ -392,11 +516,21 @@ impl Codec {
                 }
                 return Err(Error::OutputTooSmall);
             }
-            // SAFETY: runtime detection guarantees AVX2, the input prefix is a
-            // whole number of 32-byte blocks and output has exact capacity.
-            if let Err(offset) =
+            // SAFETY: runtime detection guarantees the chosen SIMD tier, the
+            // input prefix is a whole number of blocks and output has exact capacity.
+            let bulk_res = if use_vbmi {
+                unsafe {
+                    avx512::decode_vbmi_any_with(
+                        &input[..bulk_len],
+                        &mut output[..prefix_len],
+                        self.alphabet,
+                        streaming,
+                    )
+                }
+            } else {
                 unsafe { avx2::decode_with(&input[..bulk_len], output, self.alphabet, streaming) }
-            {
+            };
+            if let Err(offset) = bulk_res {
                 if self.ignore_whitespace {
                     return self.decode_whitespace(input, output);
                 }
@@ -518,6 +652,113 @@ impl Codec {
         }
     }
 
+    /// Strict, whitespace-free AVX-512 VBMI decode for inputs `>= 64` bytes.
+    #[cfg(target_arch = "x86_64")]
+    fn decode_strict_avx512_vbmi_with(
+        self,
+        input: &[u8],
+        output: &mut [MaybeUninit<u8>],
+        streaming: bool,
+    ) -> Result<usize, Error> {
+        let len = self.allocation_len(input)?;
+        if output.len() < len {
+            return Err(Error::OutputTooSmall);
+        }
+
+        let valid_end = if self.padding
+            && input.len().is_multiple_of(4)
+            && input.len() >= 4
+            && input[input.len() - 2..].contains(&b'=')
+        {
+            input.len() - 4
+        } else {
+            input.len()
+        };
+        let full_end = valid_end - valid_end % 4;
+        let prefix_len = full_end / 4 * 3;
+
+        if full_end >= 64 {
+            // SAFETY: runtime detection guarantees AVX-512 VBMI; `full_end` is a
+            // multiple of four and at least 64, and `prefix_len` is exact.
+            if let Err(offset) = unsafe {
+                avx512::decode_vbmi_any_with(
+                    &input[..full_end],
+                    &mut output[..prefix_len],
+                    self.alphabet,
+                    streaming,
+                )
+            } {
+                return Err(self.simd_error(input, offset));
+            }
+            if full_end != input.len() {
+                self.decode_final_tail(&input[full_end..], &mut output[prefix_len..len])
+                    .map_err(|err| match err {
+                        Error::InvalidByte { byte, offset } => Error::InvalidByte {
+                            byte,
+                            offset: full_end + offset,
+                        },
+                        other => other,
+                    })?;
+            }
+            Ok(len)
+        } else {
+            self.decode_strict_avx2_with(input, output, streaming)
+        }
+    }
+
+    /// Strict, whitespace-free AVX-512 BW/VL (no-VBMI) decode for Skylake-SP
+    /// and Cascade Lake on bulk inputs `>= 512` bytes.
+    #[cfg(target_arch = "x86_64")]
+    fn decode_strict_avx512_bw_with(
+        self,
+        input: &[u8],
+        output: &mut [MaybeUninit<u8>],
+        streaming: bool,
+    ) -> Result<usize, Error> {
+        let len = self.allocation_len(input)?;
+        if output.len() < len {
+            return Err(Error::OutputTooSmall);
+        }
+        let valid_end = if self.padding
+            && input.len().is_multiple_of(4)
+            && input.len() >= 4
+            && input[input.len() - 2..].contains(&b'=')
+        {
+            input.len() - 4
+        } else {
+            input.len()
+        };
+        let full_end = valid_end - valid_end % 4;
+        let prefix_len = full_end / 4 * 3;
+        if full_end >= 256 {
+            // SAFETY: runtime detection guarantees AVX-512 BW/VL + AVX2;
+            // `full_end` is a multiple of 4 and `>= 256`, `prefix_len` is exact.
+            if let Err(offset) = unsafe {
+                avx512::decode_bw_any_with(
+                    &input[..full_end],
+                    &mut output[..prefix_len],
+                    self.alphabet,
+                    streaming,
+                )
+            } {
+                return Err(self.simd_error(input, offset));
+            }
+            if full_end != input.len() {
+                self.decode_final_tail(&input[full_end..], &mut output[prefix_len..len])
+                    .map_err(|err| match err {
+                        Error::InvalidByte { byte, offset } => Error::InvalidByte {
+                            byte,
+                            offset: full_end + offset,
+                        },
+                        other => other,
+                    })?;
+            }
+            Ok(len)
+        } else {
+            self.decode_strict_avx2_with(input, output, streaming)
+        }
+    }
+
     /// Strict, whitespace-free AVX2 decode. Complete 128-byte groups decode in
     /// the 4-block assembly loop; remaining complete quartets use De Morgan
     /// AVX2 plus one optional overlapping 32-byte block, leaving at most a
@@ -570,12 +811,9 @@ impl Codec {
                     })?;
             }
         } else if full_end == 16 {
-            let head: &[u8; 16] = input[..16].try_into().unwrap();
             // SAFETY: runtime detection guarantees AVX2 and the first 16 bytes
             // form one complete 16-byte block.
-            if let Err(offset) = unsafe { avx2::decode16(head, &mut output[..12], self.alphabet) } {
-                return Err(self.simd_error(input, offset));
-            }
+            unsafe { avx2::decode16(&input[..16], &mut output[..12], self.alphabet) }?;
             if full_end != input.len() {
                 self.decode_final_tail(&input[full_end..], &mut output[prefix_len..len])
                     .map_err(|err| match err {
@@ -680,37 +918,15 @@ impl Codec {
     }
 
     /// Careful path for malformed input: preserves the exact error variant
-    /// and original byte offset.
+    /// and original byte offset, matching `validate` and `decode_scalar`.
+    #[cold]
+    #[inline(never)]
     fn decode_short_slow(
         self,
         input: &[u8],
         output: &mut [MaybeUninit<u8>],
     ) -> Result<usize, Error> {
-        let prefix = input.len().saturating_sub(1) / 4 * 4;
-        let tail_len = self.validate(&input[prefix..]).map_err(|e| match e {
-            Error::InvalidByte { byte, offset } => Error::InvalidByte {
-                byte,
-                offset: prefix + offset,
-            },
-            other => other,
-        })?;
-        let len = prefix / 4 * 3 + tail_len;
-        if output.len() < len {
-            return Err(Error::OutputTooSmall);
-        }
-        for (i, chunk) in input[..prefix].as_chunks::<4>().0.iter().enumerate() {
-            let p = i * 4;
-            let a = self.value(chunk[0], p)?;
-            let b = self.value(chunk[1], p + 1)?;
-            let c = self.value(chunk[2], p + 2)?;
-            let d = self.value(chunk[3], p + 3)?;
-            let o = i * 3;
-            output[o].write(a << 2 | b >> 4);
-            output[o + 1].write(b << 4 | c >> 2);
-            output[o + 2].write(c << 6 | d);
-        }
-        self.decode_scalar(&input[prefix..], &mut output[prefix / 4 * 3..])?;
-        Ok(len)
+        self.decode_scalar(input, output)
     }
 
     fn decode_whitespace_short(
@@ -745,10 +961,19 @@ impl Codec {
             used
         };
         #[cfg(target_arch = "x86_64")]
-        let used = if input.len() >= 64 && avx2_available() {
-            // SAFETY: runtime detection guarantees AVX2, and the staging
-            // buffer is large enough for the entire input.
-            unsafe { avx2::filter_whitespace(input, &mut buf) }.1
+        let used = if input.len() >= 64 {
+            let simd = x86_simd();
+            if simd >= X86Simd::Avx512Vbmi2 {
+                // SAFETY: runtime detection guarantees AVX-512 VBMI2, and the
+                // staging buffer is large enough for the entire input.
+                unsafe { avx512::filter_whitespace_vbmi2(input, &mut buf) }.1
+            } else if simd >= X86Simd::Avx2 {
+                // SAFETY: runtime detection guarantees AVX2, and the staging
+                // buffer is large enough for the entire input.
+                unsafe { avx2::filter_whitespace(input, &mut buf) }.1
+            } else {
+                scalar_filter(&mut buf)
+            }
         } else {
             scalar_filter(&mut buf)
         };
@@ -770,7 +995,7 @@ impl Codec {
     /// Fast path for the dominant MIME layout: 76 base64 characters followed
     /// by CRLF on every line. The structure is checked without touching the
     /// payload, then lines are copied in batches and decoded strictly.
-    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    #[cfg(not(target_arch = "x86_64"))]
     fn decode_mime_76(self, input: &[u8], output: &mut [MaybeUninit<u8>]) -> Option<usize> {
         const LINES: usize = 64;
         const STAGE_LEN: usize = 76 * LINES;
@@ -870,13 +1095,19 @@ impl Codec {
         input: &[u8],
         output: &mut [MaybeUninit<u8>],
     ) -> Result<usize, Error> {
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        if input.len() >= 65 && avx2_available() {
-            // SAFETY: AVX2 was detected above; `decode_mime_lines` writes
-            // strictly inside `output` with zero spill.
-            if let Some((consumed, written)) =
+        #[cfg(target_arch = "x86_64")]
+        if input.len() >= 65 {
+            let simd = x86_simd();
+            let mime_res = if simd >= X86Simd::Avx512Vbmi {
+                // SAFETY: AVX-512 VBMI detected above; zero spill past output.
+                unsafe { avx512::decode_mime_lines_vbmi(input, output, self.alphabet) }
+            } else if simd >= X86Simd::Avx2 {
+                // SAFETY: AVX2 detected above; zero spill past output.
                 unsafe { avx2::decode_mime_lines(input, output, self.alphabet) }
-            {
+            } else {
+                None
+            };
+            if let Some((consumed, written)) = mime_res {
                 let rest = &input[consumed..];
                 if rest.is_empty() {
                     return Ok(written);
@@ -892,7 +1123,7 @@ impl Codec {
                 };
             }
         }
-        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        #[cfg(not(target_arch = "x86_64"))]
         if input.len() >= 256
             && let Some(n) = self.decode_mime_76(input, output)
         {
@@ -940,7 +1171,11 @@ impl Codec {
                 (count, added)
             };
             #[cfg(target_arch = "x86_64")]
-            let (consumed, added) = if remaining.len() >= 256 && avx2_available() {
+            let (consumed, added) = if remaining.len() >= 64 && x86_simd() >= X86Simd::Avx512Vbmi2 {
+                // SAFETY: runtime detection guarantees AVX-512 VBMI2; the
+                // filter writes at most the supplied space.
+                unsafe { avx512::filter_whitespace_vbmi2(remaining, &mut buf[used..]) }
+            } else if remaining.len() >= 256 && x86_simd() >= X86Simd::Avx2 {
                 // SAFETY: runtime detection guarantees AVX2; the filter writes
                 // at most the supplied space and initializes its output prefix.
                 unsafe { avx2::filter_whitespace(remaining, &mut buf[used..]) }

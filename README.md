@@ -13,17 +13,18 @@
 
 </div>
 
-![yolow64 v0.3.1 Performance Overview](docs/figures/hero-benchmark.svg)
+![yolow64 Performance Overview (Intel i7-10700, AVX2, measured on v0.3.1)](docs/figures/hero-benchmark.svg)
 
 ---
 
 ## Highlights
 
+- **AVX-512 kernels (new in 0.4)**: Runtime-dispatched VBMI2 / VBMI / BW tiers in `src/avx512/` (`vpmultishiftqb` + `vpermb` encode, `vpermt2b` decode, branchless `vpcompressb` whitespace filter). On AMD Zen 5: 8 KiB encode **164.6 GB/s** and 16 KiB decode **101.4 GB/s** (`base64-turbo` 145.1 / 91.4, `simdutf` 110.5 / 62.2), first in all 9 short encode and 9 short decode sizes, and 2.8–4.9× the AVX2 path on the same core. On Skylake-SP (AVX-512 BW, no VBMI) 1.27–1.95× over AVX2 from 4 KiB. Details and caveats: [`benchmarks/cross-arch.md`](benchmarks/cross-arch.md).
 - **#1 Short Encode & Decode Latency (18 / 18 cells, 8 B – 128 B)**: Hand-scheduled AVX2 short encoders and dedicated SIMD short decoders (`decode12`, `decode24`, `decode44`, `decode88`, and single-pass `decode172`) plus unpadded exact-length paths (`16 / 32 / 64 / 128` chars) rank **#1 in every single short encode and decode size** in the 8-library benchmark (`8 B` dec **4.82 ns**, `64 B` dec **7.46 ns**, `128 B` dec **10.34 ns**; `12 B` enc **5.60 ns**, `64 B` enc **7.84 ns**, `128 B` enc **11.34 ns**).
 - **#1 Full-Validation Bulk Decode (8 KiB – 4 MiB)**: Hand-scheduled 4-shuffle AVX2 System V assembly kernels (`decode_asm.rs`) using De Morgan `vpandn` full-domain validation, `vpminub 63` Standard `'/'` clamping (12 vector ALU uops / 4 `vpshufb` per 32 B block), and Port-5-free saturating `vpaddusb` error accumulation sustain **21.1–21.7 GB/s** across 8 KiB–1 MiB and **18.56 GB/s** at 4 MiB while validating **100% of blocks and trailing padding bits**.
 - **#1 CRLF / MIME-76 Whitespace-Tolerant Decode (4 KiB – 4 MiB)**: Nibble-automaton `vpshufb` whitespace classification and fused 2-line MIME-76 tail packing (5 YMM blocks per 2 lines) sustain **12.8–15.8 GB/s** at 4 KiB–1 MiB (**1.5–1.6×** faster than `encodify`, **1.6–2.0×** faster than `simdutf`).
 - **23.45 GB/s Peak Encode + Cache-Aware Non-Temporal Streaming**: Anti-4K-aliasing AVX2 assembly encode kernels (`encode_asm.rs`) reach **23.45 GB/s** (16 KiB) / **23.36 GB/s** (64 KiB) / **22.53 GB/s** (1 MiB); adaptive non-temporal stores above `3/7` LLC plus `encode_streaming` and `decode_streaming` accelerate one-shot cold buffers by **1.45–1.62×**, and `encode_to_writer` bounds peak RSS via a 64 KiB chunk buffer.
-- **Independent Hardware Dispatch & Zero Runtime Dependencies**: Uses only the Rust standard library (`std`) at runtime. `AVX2` and `BMI2` are detected independently via `OnceLock`; `AArch64 NEON` and portable scalar fallbacks share identical validation semantics and error offsets.
+- **Independent Hardware Dispatch & Zero Runtime Dependencies**: Uses only the Rust standard library (`std`) at runtime. The CPU is classified once into a single tier (AVX-512 VBMI2 > VBMI > BW > AVX2 > scalar) and `BMI2` is detected independently; `AArch64 NEON` and portable scalar fallbacks share identical validation semantics and error offsets.
 
 ---
 
@@ -31,14 +32,14 @@
 
 ```toml
 [dependencies]
-yolow64 = "0.3"
+yolow64 = "0.4"
 ```
 
 To enable cache-aware multi-threaded encoding and decoding:
 
 ```toml
 [dependencies]
-yolow64 = { version = "0.3", features = ["parallel"] }
+yolow64 = { version = "0.4", features = ["parallel"] }
 ```
 
 ---
@@ -97,9 +98,26 @@ fn main() -> Result<(), yolow64::Error> {
 
 ---
 
-## Performance (v0.3.1)
+## Performance
 
-All 8-library comparisons were re-measured on 2026-11-26 on the same machine, inputs, and 64-byte aligned preallocated buffers (`Intel Core i7-10700` Comet Lake, AVX2 + BMI2, no AVX-512, Linux x86-64, Rust 1.99.0, `lto = "fat"`, `codegen-units = 1`, pinned via `taskset -c 4`). Full reproduction commands, raw per-round CSVs, and hardware counter analyses are in [`benchmarks/README.md`](benchmarks/README.md) and [`research/`](research/README.md).
+### AVX-512 and other CPUs (v0.4.0)
+
+Strict encode / decode in GB/s on AMD EPYC Zen 5 (AVX-512 VBMI/VBMI2), one core: `yolow64` / `base64-turbo` / `simdutf`. Higher is better; the bold value is the fastest.
+
+| Input | Encode | Decode |
+|---:|---|---|
+| **1536 B** | **129.1** / 64.8 / 71.5 | **97.6** / 43.4 / 41.5 |
+| **8 KiB** | **164.6** / 145.1 / 110.5 | **98.3** / 91.6 / 58.3 |
+| **16 KiB** | **163.0** / 146.6 / 130.8 | **101.4** / 91.4 / 62.2 |
+| **64 KiB** | 81.0 / **84.8** / 85.0 | 82.5 / **89.4** / 65.5 |
+| **1 MiB** | **54.9** / 47.3 / 52.4 | **54.9** / 47.5 / 49.3 |
+| **4 MiB** | **40.9** / 34.1 / 27.3 | 39.5 / 40.3 / **43.7** |
+
+Skylake-SP (BW tier): 1.27–1.95× over AVX2 from 4 KiB (the tier is only used from 512 B). Zen 3 (AVX2 tier) is first in all 9 short decode sizes and leads most bulk sizes, with a few exceptions listed in [`benchmarks/cross-arch.md`](benchmarks/cross-arch.md). The Zen 5 and Skylake-SP numbers are cloud VM medians from single sessions and are noisy above 1 MiB.
+
+### Intel i7-10700 (AVX2) 8-library tables, measured on v0.3.1
+
+The tables below were measured on v0.3.1; v0.4.0 changes to the AVX2 path are limited to the short-decode and mid-size-encode adjustments in the [changelog](CHANGELOG.md). All 8-library comparisons were re-measured on 2026-11-26 on the same machine, inputs, and 64-byte aligned preallocated buffers (`Intel Core i7-10700` Comet Lake, AVX2 + BMI2, no AVX-512, Linux x86-64, Rust 1.99.0, `lto = "fat"`, `codegen-units = 1`, pinned via `taskset -c 4`). Full reproduction commands, raw per-round CSVs, and hardware counter analyses are in [`benchmarks/README.md`](benchmarks/README.md) and [`research/`](research/README.md).
 
 ### 1. Short Input Latency (8 B – 128 B, ns/call, lower is better)
 

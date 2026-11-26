@@ -909,7 +909,7 @@ def cpu_dispatch() -> None:
     body = header_band(
         width,
         "Runtime CPU Feature Dispatch & Fallback Contract",
-        "AVX2 and BMI2 are detected independently via OnceLock · Zero illegal-instruction risk on AVX2-only CPUs",
+        "One cached tier: AVX-512 VBMI2 > VBMI > BW > AVX2 > scalar · BMI2 detected independently · No illegal-instruction risk on older CPUs",
         [
             ("Independent Feature Gates", "#0f766e", "#ccfbf1"),
             ("Zero Runtime Dependencies", "#1d4ed8", "#dbeafe"),
@@ -965,6 +965,11 @@ def cpu_dispatch() -> None:
     body += text(466, 350, "AArch64 NEON / Portable Scalar Fallback", 13, INK, anchor="middle", weight=700)
     body += text(466, 370, "NEON vector loop on aarch64 · 4-char scalar table loop elsewhere", 11, INK_SOFT, anchor="middle")
     body += text(466, 388, "Identical byte output, padding bit checks, and InvalidByte offsets", 11, MUTED, anchor="middle")
+
+    body += rect(712, 352, 312, 58, TEAL_BG, rx=8, stroke=TEAL, sw=1.5)
+    body += text(868, 372, "x86-64 tier above Gate 1 (src/cpu.rs)", 12, TEAL_DARK, anchor="middle", weight=700)
+    body += text(868, 390, "Vbmi2 > Vbmi > Bw > Avx2 > Scalar", 11, INK, anchor="middle", family=MONO)
+    body += text(868, 404, "Bw tier from 512 B only; shorter inputs use AVX2", 10, MUTED, anchor="middle")
 
     body += text(
         24,

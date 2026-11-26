@@ -1,0 +1,823 @@
+//! Hand-scheduled x86-64 System V AVX-512 assembly kernels for Base64 encoding.
+//!
+//! Provides two ISA tiers:
+//! - **AVX-512 VBMI (`avx512f + avx512bw + avx512vl + avx512vbmi`)**:
+//!   Encodes 48 raw bytes to 64 Base64 characters in 3 vector ALU instructions
+//!   (`vpermb` + `vpmultishiftqb` + `vpermb`), with both Standard and URL-safe
+//!   alphabets sharing the exact same kernel (only the 64-byte alphabet table
+//!   changes). Includes cached (`yolow64_encode_vbmi`) and 64-byte-aligned
+//!   non-temporal streaming (`yolow64_encode_vbmi_nt`) variants.
+//! - **AVX-512 BW/VL (`avx512f + avx512bw + avx512vl`, no VBMI)**:
+//!   Widened 512-bit `vpermd` + `vpshufb` + `vpmulhuw`/`vpmullw` + opmask
+//!   `vpcmpgtb` encoder (`yolow64_encode_bw`, `yolow64_encode_bw_nt`) for
+//!   Skylake-SP / Cascade Lake empirical verification and dispatch.
+
+use crate::tables::{STANDARD_ALPHABET, URL_ALPHABET};
+
+#[repr(C, align(64))]
+pub(super) struct EncodeVbmiParams {
+    shuf0: [u8; 64],    // offset 0:   gather 8×6 bytes from L0[0..48]
+    ctrl: [u8; 64],     // offset 64:  vpmultishiftqb bit offsets [42,36,30,24,18,12,6,0]
+    alphabet: [u8; 64], // offset 128: 64-byte Base64 lookup table
+    shuf1: [u8; 64],    // offset 192: gather 8×6 bytes from (L0[48..64] || L1[0..32]) via vpermi2b
+    shuf2: [u8; 64],    // offset 256: gather 8×6 bytes from (L1[32..64] || L2[0..16]) via vpermi2b
+    shuf3: [u8; 64],    // offset 320: gather 8×6 bytes from L2[16..64] via vpermb
+}
+
+const fn make_vbmi_params(alphabet: &[u8; 64]) -> EncodeVbmiParams {
+    let mut shuf0 = [0u8; 64];
+    let mut shuf1 = [0u8; 64];
+    let mut shuf2 = [0u8; 64];
+    let mut shuf3 = [0u8; 64];
+    let mut ctrl = [0u8; 64];
+    let shifts = [42u8, 36, 30, 24, 18, 12, 6, 0];
+    let mut q = 0;
+    while q < 8 {
+        let base_in = (q * 6) as u8;
+        let base_out = q * 8;
+        let mut b = 0;
+        while b < 6 {
+            let idx = base_in + (5 - b) as u8;
+            shuf0[base_out + b] = idx;
+            shuf1[base_out + b] = idx + 48;
+            shuf2[base_out + b] = idx + 32;
+            shuf3[base_out + b] = idx + 16;
+            b += 1;
+        }
+        let mut j = 0;
+        while j < 8 {
+            ctrl[base_out + j] = shifts[j];
+            j += 1;
+        }
+        q += 1;
+    }
+    EncodeVbmiParams {
+        shuf0,
+        ctrl,
+        alphabet: *alphabet,
+        shuf1,
+        shuf2,
+        shuf3,
+    }
+}
+
+pub(super) static STD_VBMI_ENC_PARAMS: EncodeVbmiParams = make_vbmi_params(STANDARD_ALPHABET);
+pub(super) static URL_VBMI_ENC_PARAMS: EncodeVbmiParams = make_vbmi_params(URL_ALPHABET);
+
+const fn repeat4_64(bytes: [u8; 4]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut i = 0;
+    while i < 16 {
+        out[i * 4] = bytes[0];
+        out[i * 4 + 1] = bytes[1];
+        out[i * 4 + 2] = bytes[2];
+        out[i * 4 + 3] = bytes[3];
+        i += 1;
+    }
+    out
+}
+
+const fn repeat16_64(bytes: [u8; 16]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        out[i] = bytes[i & 15];
+        i += 1;
+    }
+    out
+}
+
+#[repr(C, align(64))]
+pub(super) struct EncodeBwParams {
+    perm_d: [u32; 16],     // offset 0
+    shuf16: [u8; 64],      // offset 64
+    mask_high: [u8; 64],   // offset 128
+    mul_high: [u8; 64],    // offset 192
+    mask_low: [u8; 64],    // offset 256
+    mul_low: [u8; 64],     // offset 320
+    fifty_one: [u8; 64],   // offset 384
+    twenty_five: [u8; 64], // offset 448
+    ones: [u8; 64],        // offset 512
+    offsets: [u8; 64],     // offset 576
+}
+
+const fn make_bw_params(url: bool) -> EncodeBwParams {
+    let (s62, s63) = if url { (-17i8, 32i8) } else { (-19i8, -16i8) };
+    let off16 = [
+        65u8,
+        71,
+        (-4i8) as u8,
+        (-4i8) as u8,
+        (-4i8) as u8,
+        (-4i8) as u8,
+        (-4i8) as u8,
+        (-4i8) as u8,
+        (-4i8) as u8,
+        (-4i8) as u8,
+        (-4i8) as u8,
+        (-4i8) as u8,
+        s62 as u8,
+        s63 as u8,
+        0,
+        0,
+    ];
+    EncodeBwParams {
+        perm_d: [0, 1, 2, 0, 3, 4, 5, 0, 6, 7, 8, 0, 9, 10, 11, 0],
+        shuf16: repeat16_64([1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10]),
+        mask_high: repeat4_64([0x00, 0xfc, 0xc0, 0x0f]),
+        mul_high: repeat4_64([0x40, 0x00, 0x00, 0x04]),
+        mask_low: repeat4_64([0xf0, 0x03, 0x3f, 0x00]),
+        mul_low: repeat4_64([0x10, 0x00, 0x00, 0x01]),
+        fifty_one: [51; 64],
+        twenty_five: [25; 64],
+        ones: [1; 64],
+        offsets: repeat16_64(off16),
+    }
+}
+
+pub(super) static STD_BW_ENC_PARAMS: EncodeBwParams = make_bw_params(false);
+pub(super) static URL_BW_ENC_PARAMS: EncodeBwParams = make_bw_params(true);
+
+unsafe extern "sysv64" {
+    /// Encode all `len` bytes of `src[..len]` (`len >= 1`) using AVX-512 VBMI
+    /// cached stores, including the final 1..2 byte tail and optional `=` padding.
+    /// Returns exact output bytes written (`encoded_len(len)`).
+    pub(super) fn yolow64_encode_vbmi(
+        src: *const u8,
+        dst: *mut u8,
+        len: usize,
+        params: *const EncodeVbmiParams,
+        padding: usize,
+    ) -> usize;
+
+    /// Encode all `len` bytes of `src[..len]` (`len >= 48`, `dst` 16-byte aligned)
+    /// using AVX-512 VBMI 64-byte non-temporal stores after automatic 16B->64B
+    /// alignment peeling, followed by `sfence` and masked tail with optional padding.
+    /// Returns exact output bytes written (`encoded_len(len)`).
+    pub(super) fn yolow64_encode_vbmi_nt(
+        src: *const u8,
+        dst: *mut u8,
+        len: usize,
+        params: *const EncodeVbmiParams,
+        padding: usize,
+    ) -> usize;
+
+    /// Encode all complete 3-byte groups of `src[..len]` (`len >= 48`) using
+    /// AVX-512 BW/VL (no VBMI) cached stores. Returns `len / 3 * 3`.
+    pub(super) fn yolow64_encode_bw(
+        src: *const u8,
+        dst: *mut u8,
+        len: usize,
+        params: *const EncodeBwParams,
+    ) -> usize;
+
+    /// Encode all complete 3-byte groups of `src[..len]` (`len >= 48`, `dst`
+    /// 16-byte aligned) using AVX-512 BW/VL 64-byte non-temporal stores.
+    pub(super) fn yolow64_encode_bw_nt(
+        src: *const u8,
+        dst: *mut u8,
+        len: usize,
+        params: *const EncodeBwParams,
+    ) -> usize;
+}
+
+x86_global_asm!(
+    r#"
+    // =========================================================================
+    // AVX-512 VBMI Encode macros (3-Load Zero-Split via <48> = (0,16,32,48) in Z/64Z)
+    // Constants:
+    //   zmm16 = shuf0     zmm17 = ctrl      zmm18 = alphabet
+    //   zmm19 = shuf1     zmm20 = shuf2     zmm21 = shuf3
+    // =========================================================================
+    .macro LOAD_VBMI_ENC_CONSTS
+    vmovdqa64  0(%rcx), %zmm16
+    vmovdqa64  64(%rcx), %zmm17
+    vmovdqa64  128(%rcx), %zmm18
+    vmovdqa64  192(%rcx), %zmm19
+    vmovdqa64  256(%rcx), %zmm20
+    vmovdqa64  320(%rcx), %zmm21
+    .endm
+
+    // Encode 4 blocks (192B = 3 contiguous 64B loads -> 256B = 4 contiguous 64B stores).
+    // ZERO cache-line-splitting loads, ZERO read overhang past 192B!
+    .macro ENC_VBMI_4 base_in, base_out, store_op
+    vmovdqu64      (\base_in + 0)(%rdi), %zmm8
+    vmovdqu64      (\base_in + 64)(%rdi), %zmm9
+    vmovdqu64      (\base_in + 128)(%rdi), %zmm10
+    vpermb         %zmm8, %zmm16, %zmm0
+    vmovdqa64      %zmm19, %zmm1
+    vpermi2b       %zmm9, %zmm8, %zmm1
+    vmovdqa64      %zmm20, %zmm2
+    vpermi2b       %zmm10, %zmm9, %zmm2
+    vpermb         %zmm10, %zmm21, %zmm3
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpmultishiftqb %zmm1, %zmm17, %zmm1
+    vpmultishiftqb %zmm2, %zmm17, %zmm2
+    vpmultishiftqb %zmm3, %zmm17, %zmm3
+    vpermb         %zmm18, %zmm0, %zmm0
+    vpermb         %zmm18, %zmm1, %zmm1
+    vpermb         %zmm18, %zmm2, %zmm2
+    vpermb         %zmm18, %zmm3, %zmm3
+    \store_op      %zmm0, (\base_out + 0)(%rsi)
+    \store_op      %zmm1, (\base_out + 64)(%rsi)
+    \store_op      %zmm2, (\base_out + 128)(%rsi)
+    \store_op      %zmm3, (\base_out + 192)(%rsi)
+    .endm
+
+    // Encode 8 blocks (384B = 6 contiguous 64B loads -> 512B = 8 contiguous 64B stores).
+    // All 6 loads precede all 8 stores (defeats 4K aliasing & cache-line splits).
+    .macro ENC_VBMI_8 store_op
+    vmovdqu64      0(%rdi), %zmm8
+    vmovdqu64      64(%rdi), %zmm9
+    vmovdqu64      128(%rdi), %zmm10
+    vmovdqu64      192(%rdi), %zmm11
+    vmovdqu64      256(%rdi), %zmm12
+    vmovdqu64      320(%rdi), %zmm13
+    vpermb         %zmm8, %zmm16, %zmm0
+    vmovdqa64      %zmm19, %zmm1
+    vpermi2b       %zmm9, %zmm8, %zmm1
+    vmovdqa64      %zmm20, %zmm2
+    vpermi2b       %zmm10, %zmm9, %zmm2
+    vpermb         %zmm10, %zmm21, %zmm3
+    vpermb         %zmm11, %zmm16, %zmm4
+    vmovdqa64      %zmm19, %zmm5
+    vpermi2b       %zmm12, %zmm11, %zmm5
+    vmovdqa64      %zmm20, %zmm6
+    vpermi2b       %zmm13, %zmm12, %zmm6
+    vpermb         %zmm13, %zmm21, %zmm7
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpmultishiftqb %zmm1, %zmm17, %zmm1
+    vpmultishiftqb %zmm2, %zmm17, %zmm2
+    vpmultishiftqb %zmm3, %zmm17, %zmm3
+    vpmultishiftqb %zmm4, %zmm17, %zmm4
+    vpmultishiftqb %zmm5, %zmm17, %zmm5
+    vpmultishiftqb %zmm6, %zmm17, %zmm6
+    vpmultishiftqb %zmm7, %zmm17, %zmm7
+    vpermb         %zmm18, %zmm0, %zmm0
+    vpermb         %zmm18, %zmm1, %zmm1
+    vpermb         %zmm18, %zmm2, %zmm2
+    vpermb         %zmm18, %zmm3, %zmm3
+    vpermb         %zmm18, %zmm4, %zmm4
+    vpermb         %zmm18, %zmm5, %zmm5
+    vpermb         %zmm18, %zmm6, %zmm6
+    vpermb         %zmm18, %zmm7, %zmm7
+    \store_op      %zmm0, 0(%rsi)
+    \store_op      %zmm1, 64(%rsi)
+    \store_op      %zmm2, 128(%rsi)
+    \store_op      %zmm3, 192(%rsi)
+    \store_op      %zmm4, 256(%rsi)
+    \store_op      %zmm5, 320(%rsi)
+    \store_op      %zmm6, 384(%rsi)
+    \store_op      %zmm7, 448(%rsi)
+    .endm
+
+    // Encode trailing 1..47 input bytes at (%rdi) into (%rsi) with optional
+    // padding (%r9 != 0) via one masked ZMM load + one masked ZMM store (zero
+    // overlapping writes, zero scalar fallback). Advances %rsi by bytes written.
+    .macro ENC_VBMI_TAIL_MASKED
+    mov    $1, %rax
+    mov    %rdx, %rcx
+    shl    %cl, %rax
+    dec    %rax
+    kmovq  %rax, %k1                     // in_mask = (1 << rdx) - 1
+    vmovdqu8       0(%rdi), %zmm0{{%k1}}{{z}}
+    vpermb         %zmm0, %zmm16, %zmm0
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpermb         %zmm18, %zmm0, %zmm0
+    imul   $43691, %rdx, %rax
+    shr    $17, %rax                     // rax = groups = rdx / 3 (0..15)
+    lea    (%rax, %rax, 2), %r10         // r10 = groups * 3
+    sub    %r10, %rdx                    // rdx = rem in (0, 1, 2)
+    shl    $2, %rax                      // rax = groups * 4
+    mov    %rax, %r10                    // r10 = data_chars
+    mov    %rax, %r11                    // r11 = total_chars
+    test   %rdx, %rdx
+    jz     1f
+    lea    1(%rax, %rdx), %r10           // data_chars = groups * 4 + rem + 1
+    mov    %r10, %r11
+    test   %r9, %r9
+    jz     1f
+    lea    4(%rax), %r11                 // total_chars = groups * 4 + 4
+1:
+    mov    $64, %rcx
+    sub    %r11, %rcx
+    mov    $-1, %rax
+    shr    %cl, %rax                     // rax = out_mask (exact for 1..=64)
+    kmovq  %rax, %k2
+    mov    $64, %rcx
+    sub    %r10, %rcx
+    mov    $-1, %rdx
+    shr    %cl, %rdx                     // rdx = data_mask
+    xor    %rdx, %rax                    // rax = pad_mask (0, 1, or 2 bits)
+    jz     2f
+    kmovq  %rax, %k3
+    mov    $0x3d, %eax                   // '='
+    vpbroadcastb %eax, %zmm1
+    vmovdqu8 %zmm1, %zmm0{{%k3}}
+2:
+    vmovdqu8 %zmm0, 0(%rsi){{%k2}}
+    add    %r11, %rsi
+    .endm
+
+    // =========================================================================
+    // Cached AVX-512 VBMI encoder
+    // Args: rdi = src, rsi = dst, rdx = len, rcx = params, r8 = padding (0/1)
+    // Returns: rax = exact encoded bytes written
+    // =========================================================================
+    YOLOW_FN yolow64_encode_vbmi
+    mov %rsi, %r10                       // temp save dst_orig
+    mov %r8, %r9                         // r9 = padding
+    mov %r10, %r8                        // r8 = dst_orig
+    LOAD_VBMI_ENC_CONSTS
+
+    cmp $384, %rdx
+    jb .Lev_rem4
+
+    // Write-intent prefetch (prefetchw on dst ONLY) once working set exits L1d
+    // (> 48 KiB raw => > 112 KiB WS). RFO Asymmetry Law: Zen 5's hardware stream
+    // prefetcher already saturates the sequential read stream (software prefetcht0
+    // on src competes for L1d MABs), whereas the 4-line/iter write stream needs
+    // RFO ownership pre-acquired from L2/L3. Using 4-block ENC_VBMI_4 avoids
+    // bursting 8 simultaneous RFOs into the store queue.
+    cmp $49152, %rdx
+    jbe .Lev_loop8_nopf_entry
+    sub $1728, %rdx
+    .p2align 5
+.Lev_loop4_pfw:
+    prefetchw 2048(%rsi)
+    prefetchw 2112(%rsi)
+    prefetchw 2176(%rsi)
+    prefetchw 2240(%rsi)
+    ENC_VBMI_4 0, 0, vmovdqu64
+    add $192, %rdi
+    add $256, %rsi
+    sub $192, %rdx
+    ja .Lev_loop4_pfw
+    add $1728, %rdx
+
+.Lev_loop8_nopf_entry:
+    cmp $384, %rdx
+    jb .Lev_rem4
+    sub $384, %rdx
+    .p2align 5
+.Lev_loop8_nopf:
+    ENC_VBMI_8 vmovdqu64
+    add $384, %rdi
+    add $512, %rsi
+    sub $384, %rdx
+    jae .Lev_loop8_nopf
+    add $384, %rdx
+
+.Lev_rem4:
+    cmp $192, %rdx
+    jb .Lev_rem2
+    ENC_VBMI_4 0, 0, vmovdqu64
+    add $192, %rdi
+    add $256, %rsi
+    sub $192, %rdx
+
+.Lev_rem2:
+    cmp $112, %rdx
+    jb .Lev_rem1
+    vpermb         0(%rdi), %zmm16, %zmm0
+    vpermb         48(%rdi), %zmm16, %zmm1
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpmultishiftqb %zmm1, %zmm17, %zmm1
+    vpermb         %zmm18, %zmm0, %zmm0
+    vpermb         %zmm18, %zmm1, %zmm1
+    vmovdqu64      %zmm0, 0(%rsi)
+    vmovdqu64      %zmm1, 64(%rsi)
+    add $96, %rdi
+    add $128, %rsi
+    sub $96, %rdx
+
+.Lev_rem1:
+    cmp $64, %rdx
+    jb .Lev_tail48
+    vpermb         0(%rdi), %zmm16, %zmm0
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpermb         %zmm18, %zmm0, %zmm0
+    vmovdqu64      %zmm0, 0(%rsi)
+    add $48, %rdi
+    add $64, %rsi
+    sub $48, %rdx
+
+.Lev_tail48:
+    cmp $48, %rdx
+    jb .Lev_tail_masked
+    movabs $0x0000ffffffffffff, %rax
+    kmovq          %rax, %k1
+    vmovdqu8       0(%rdi), %zmm0{{%k1}}{{z}}
+    vpermb         %zmm0, %zmm16, %zmm0
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpermb         %zmm18, %zmm0, %zmm0
+    vmovdqu64      %zmm0, 0(%rsi)
+    add $48, %rdi
+    add $64, %rsi
+    sub $48, %rdx
+
+.Lev_tail_masked:
+    test %rdx, %rdx
+    jz .Lev_done
+    ENC_VBMI_TAIL_MASKED
+
+.Lev_done:
+    mov %rsi, %rax
+    sub %r8, %rax
+    vzeroupper
+    ret
+    YOLOW_END yolow64_encode_vbmi
+
+    // =========================================================================
+    // Streaming (64B aligned vmovntdq %zmm) AVX-512 VBMI encoder
+    // Precondition: len >= 48, dst % 16 == 0.
+    // Args: rdi = src, rsi = dst, rdx = len, rcx = params, r8 = padding (0/1)
+    // Returns: rax = exact encoded bytes written
+    // =========================================================================
+    YOLOW_FN yolow64_encode_vbmi_nt
+    mov %r8, %r9                         // r9 = padding (preserved across loop!)
+    mov %rsi, %r8                        // r8 = dst_orig
+    LOAD_VBMI_ENC_CONSTS
+    movabs $0x0000ffffffffffff, %rax
+    kmovq          %rax, %k1
+
+    // Align dst to 64 bytes via masked store of 16, 32, or 48 bytes.
+    mov %rsi, %r11
+    neg %r11
+    and $63, %r11                        // r11 = peel_out in (0, 16, 32, 48)
+    jz .Levnt_aligned
+    vmovdqu8       0(%rdi), %zmm0{{%k1}}{{z}}
+    vpermb         %zmm0, %zmm16, %zmm0
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpermb         %zmm18, %zmm0, %zmm0
+    mov $1, %rax
+    mov %r11, %rcx                       // cl = peel_out (16, 32, or 48)
+    shl %cl, %rax
+    dec %rax
+    kmovq          %rax, %k2
+    vmovdqu8       %zmm0, 0(%rsi){{%k2}}
+    mov %r11, %r10
+    shr $2, %r10                         // peel_groups = peel_out / 4
+    lea (%r10, %r10, 2), %r10            // peel_in = peel_groups * 3
+    add %r10, %rdi
+    add %r11, %rsi
+    sub %r10, %rdx
+
+.Levnt_aligned:
+    cmp $384, %rdx
+    jb .Levnt_rem4
+
+    cmp $8576, %rdx
+    jbe .Levnt_loop8_nopf_entry
+    sub $8576, %rdx
+    .p2align 5
+.Levnt_loop8_pf:
+    prefetcht0 8192(%rdi)
+    prefetcht0 8256(%rdi)
+    prefetcht0 8320(%rdi)
+    prefetcht0 8384(%rdi)
+    prefetcht0 8448(%rdi)
+    prefetcht0 8512(%rdi)
+    ENC_VBMI_8 vmovntdq
+    add $384, %rdi
+    add $512, %rsi
+    sub $384, %rdx
+    ja .Levnt_loop8_pf
+    add $8576, %rdx
+
+.Levnt_loop8_nopf_entry:
+    cmp $384, %rdx
+    jb .Levnt_rem4
+    sub $384, %rdx
+    .p2align 5
+.Levnt_loop8_nopf:
+    ENC_VBMI_8 vmovntdq
+    add $384, %rdi
+    add $512, %rsi
+    sub $384, %rdx
+    jae .Levnt_loop8_nopf
+    add $384, %rdx
+
+.Levnt_rem4:
+    cmp $192, %rdx
+    jb .Levnt_rem1
+    ENC_VBMI_4 0, 0, vmovntdq
+    add $192, %rdi
+    add $256, %rsi
+    sub $192, %rdx
+
+.Levnt_rem1:
+    cmp $64, %rdx
+    jb .Levnt_tail48
+    .p2align 4
+.Levnt_loop1:
+    vpermb         0(%rdi), %zmm16, %zmm0
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpermb         %zmm18, %zmm0, %zmm0
+    vmovntdq       %zmm0, 0(%rsi)
+    add $48, %rdi
+    add $64, %rsi
+    sub $48, %rdx
+    cmp $64, %rdx
+    jae .Levnt_loop1
+
+.Levnt_tail48:
+    cmp $48, %rdx
+    jb .Levnt_tail_masked
+    vmovdqu8       0(%rdi), %zmm0{{%k1}}{{z}}
+    vpermb         %zmm0, %zmm16, %zmm0
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpermb         %zmm18, %zmm0, %zmm0
+    vmovntdq       %zmm0, 0(%rsi)
+    add $48, %rdi
+    add $64, %rsi
+    sub $48, %rdx
+
+.Levnt_tail_masked:
+    sfence
+    test %rdx, %rdx
+    jz .Levnt_done
+    ENC_VBMI_TAIL_MASKED
+
+.Levnt_done:
+    mov %rsi, %rax
+    sub %r8, %rax
+    vzeroupper
+    ret
+    YOLOW_END yolow64_encode_vbmi_nt
+
+    // =========================================================================
+    // AVX-512 BW/VL (No-VBMI) Encode macros
+    // Constants:
+    //   zmm16 = perm_d      zmm17 = shuf16     zmm18 = mask_high
+    //   zmm19 = mul_high    zmm20 = mask_low   zmm21 = mul_low
+    //   zmm22 = fifty_one   zmm23 = twenty_five
+    //   zmm24 = ones        zmm25 = offsets
+    // =========================================================================
+    .macro LOAD_BW_ENC_CONSTS
+    vmovdqa64  0(%rcx), %zmm16
+    vmovdqa64  64(%rcx), %zmm17
+    vmovdqa64  128(%rcx), %zmm18
+    vmovdqa64  192(%rcx), %zmm19
+    vmovdqa64  256(%rcx), %zmm20
+    vmovdqa64  320(%rcx), %zmm21
+    vmovdqa64  384(%rcx), %zmm22
+    vmovdqa64  448(%rcx), %zmm23
+    vmovdqa64  512(%rcx), %zmm24
+    vmovdqa64  576(%rcx), %zmm25
+    .endm
+
+    // Encode ZMM register `reg` (after vpermd) in-place using scratch `tmp` and mask `km`.
+    .macro ENC_BW_REG reg, tmp, km
+    vpshufb   %zmm17, %zmm\reg, %zmm\reg
+    vpandd    %zmm18, %zmm\reg, %zmm\tmp
+    vpandd    %zmm20, %zmm\reg, %zmm\reg
+    vpmulhuw  %zmm19, %zmm\tmp, %zmm\tmp
+    vpmullw   %zmm21, %zmm\reg, %zmm\reg
+    vpord     %zmm\tmp, %zmm\reg, %zmm\reg
+    vpsubusb  %zmm22, %zmm\reg, %zmm\tmp
+    vpcmpgtb  %zmm23, %zmm\reg, %k\km
+    vpaddb    %zmm24, %zmm\tmp, %zmm\tmp{{%k\km}}
+    vpshufb   %zmm\tmp, %zmm25, %zmm\tmp
+    vpaddb    %zmm\tmp, %zmm\reg, %zmm\reg
+    .endm
+
+    // Encode 4 blocks (192B -> 256B), all 4 loads precede all 4 stores.
+    .macro ENC_BW_4 base_in, base_out, store_op
+    vpermd    (\base_in + 0)(%rdi), %zmm16, %zmm0
+    vpermd    (\base_in + 48)(%rdi), %zmm16, %zmm1
+    vpermd    (\base_in + 96)(%rdi), %zmm16, %zmm2
+    vpermd    (\base_in + 144)(%rdi), %zmm16, %zmm3
+    ENC_BW_REG 0, 4, 2
+    ENC_BW_REG 1, 5, 3
+    ENC_BW_REG 2, 6, 4
+    ENC_BW_REG 3, 7, 5
+    \store_op %zmm0, (\base_out + 0)(%rsi)
+    \store_op %zmm1, (\base_out + 64)(%rsi)
+    \store_op %zmm2, (\base_out + 128)(%rsi)
+    \store_op %zmm3, (\base_out + 192)(%rsi)
+    .endm
+
+    // =========================================================================
+    // Cached AVX-512 BW/VL (no-VBMI) encoder
+    // =========================================================================
+    YOLOW_FN yolow64_encode_bw
+    mov %rdi, %r8
+    LOAD_BW_ENC_CONSTS
+
+    cmp $400, %rdx
+    jb .Lebw_rem4
+
+    cmp $524288, %rdx
+    jbe .Lebw_loop8_nopf_entry
+    sub $8576, %rdx
+    .p2align 5
+.Lebw_loop8_pf:
+    prefetcht0 8192(%rdi)
+    prefetcht0 8256(%rdi)
+    prefetcht0 8320(%rdi)
+    prefetcht0 8384(%rdi)
+    prefetcht0 8448(%rdi)
+    prefetcht0 8512(%rdi)
+    ENC_BW_4 0, 0, vmovdqu64
+    ENC_BW_4 192, 256, vmovdqu64
+    add $384, %rdi
+    add $512, %rsi
+    sub $384, %rdx
+    ja .Lebw_loop8_pf
+    add $8576, %rdx
+
+.Lebw_loop8_nopf_entry:
+    cmp $400, %rdx
+    jb .Lebw_rem4
+    sub $400, %rdx
+    .p2align 5
+.Lebw_loop8_nopf:
+    ENC_BW_4 0, 0, vmovdqu64
+    ENC_BW_4 192, 256, vmovdqu64
+    add $384, %rdi
+    add $512, %rsi
+    sub $384, %rdx
+    jae .Lebw_loop8_nopf
+    add $400, %rdx
+
+.Lebw_rem4:
+    cmp $208, %rdx
+    jb .Lebw_rem1
+    ENC_BW_4 0, 0, vmovdqu64
+    add $192, %rdi
+    add $256, %rsi
+    sub $192, %rdx
+
+.Lebw_rem1:
+    cmp $64, %rdx
+    jb .Lebw_tail48
+    .p2align 4
+.Lebw_loop1:
+    vpermd    0(%rdi), %zmm16, %zmm0
+    ENC_BW_REG 0, 1, 2
+    vmovdqu64 %zmm0, 0(%rsi)
+    add $48, %rdi
+    add $64, %rsi
+    sub $48, %rdx
+    cmp $64, %rdx
+    jae .Lebw_loop1
+
+.Lebw_tail48:
+    cmp $48, %rdx
+    jb .Lebw_overlap
+    movabs $0x0000ffffffffffff, %rax
+    kmovq     %rax, %k1
+    vmovdqu8  0(%rdi), %zmm0{{%k1}}{{z}}
+    vpermd    %zmm0, %zmm16, %zmm0
+    ENC_BW_REG 0, 1, 2
+    vmovdqu64 %zmm0, 0(%rsi)
+    add $48, %rdi
+    add $64, %rsi
+    sub $48, %rdx
+
+.Lebw_overlap:
+    cmp $3, %rdx
+    jb .Lebw_done
+    movabs $0x0000ffffffffffff, %rax
+    kmovq     %rax, %k1
+    imul $43691, %rdx, %rax
+    shr $17, %rax
+    lea (%rax, %rax, 2), %r11
+    add %r11, %rdi
+    shl $2, %rax
+    add %rax, %rsi
+    vmovdqu8  -48(%rdi), %zmm0{{%k1}}{{z}}
+    vpermd    %zmm0, %zmm16, %zmm0
+    ENC_BW_REG 0, 1, 2
+    vmovdqu64 %zmm0, -64(%rsi)
+
+.Lebw_done:
+    mov %rdi, %rax
+    sub %r8, %rax
+    vzeroupper
+    ret
+    YOLOW_END yolow64_encode_bw
+
+    // =========================================================================
+    // Streaming (64B aligned vmovntdq %zmm) AVX-512 BW/VL encoder
+    // =========================================================================
+    YOLOW_FN yolow64_encode_bw_nt
+    mov %rdi, %r8
+    LOAD_BW_ENC_CONSTS
+    movabs $0x0000ffffffffffff, %rax
+    kmovq     %rax, %k1
+
+    mov %rsi, %r9
+    neg %r9
+    and $63, %r9
+    jz .Lebwnt_aligned
+    vmovdqu8  0(%rdi), %zmm0{{%k1}}{{z}}
+    vpermd    %zmm0, %zmm16, %zmm0
+    ENC_BW_REG 0, 1, 2
+    mov $1, %rax
+    mov %r9, %rcx
+    shl %cl, %rax
+    dec %rax
+    kmovq     %rax, %k6
+    vmovdqu8  %zmm0, 0(%rsi){{%k6}}
+    mov %r9, %r10
+    shr $2, %r10
+    lea (%r10, %r10, 2), %r10
+    add %r10, %rdi
+    add %r9, %rsi
+    sub %r10, %rdx
+
+.Lebwnt_aligned:
+    cmp $400, %rdx
+    jb .Lebwnt_rem4
+
+    cmp $8576, %rdx
+    jbe .Lebwnt_loop8_nopf_entry
+    sub $8576, %rdx
+    .p2align 5
+.Lebwnt_loop8_pf:
+    prefetcht0 8192(%rdi)
+    prefetcht0 8256(%rdi)
+    prefetcht0 8320(%rdi)
+    prefetcht0 8384(%rdi)
+    prefetcht0 8448(%rdi)
+    prefetcht0 8512(%rdi)
+    ENC_BW_4 0, 0, vmovntdq
+    ENC_BW_4 192, 256, vmovntdq
+    add $384, %rdi
+    add $512, %rsi
+    sub $384, %rdx
+    ja .Lebwnt_loop8_pf
+    add $8576, %rdx
+
+.Lebwnt_loop8_nopf_entry:
+    cmp $400, %rdx
+    jb .Lebwnt_rem4
+    sub $400, %rdx
+    .p2align 5
+.Lebwnt_loop8_nopf:
+    ENC_BW_4 0, 0, vmovntdq
+    ENC_BW_4 192, 256, vmovntdq
+    add $384, %rdi
+    add $512, %rsi
+    sub $384, %rdx
+    jae .Lebwnt_loop8_nopf
+    add $400, %rdx
+
+.Lebwnt_rem4:
+    cmp $208, %rdx
+    jb .Lebwnt_rem1
+    ENC_BW_4 0, 0, vmovntdq
+    add $192, %rdi
+    add $256, %rsi
+    sub $192, %rdx
+
+.Lebwnt_rem1:
+    cmp $64, %rdx
+    jb .Lebwnt_tail48
+    .p2align 4
+.Lebwnt_loop1:
+    vpermd    0(%rdi), %zmm16, %zmm0
+    ENC_BW_REG 0, 1, 2
+    vmovntdq  %zmm0, 0(%rsi)
+    add $48, %rdi
+    add $64, %rsi
+    sub $48, %rdx
+    cmp $64, %rdx
+    jae .Lebwnt_loop1
+
+.Lebwnt_tail48:
+    cmp $48, %rdx
+    jb .Lebwnt_overlap
+    vmovdqu8  0(%rdi), %zmm0{{%k1}}{{z}}
+    vpermd    %zmm0, %zmm16, %zmm0
+    ENC_BW_REG 0, 1, 2
+    vmovntdq  %zmm0, 0(%rsi)
+    add $48, %rdi
+    add $64, %rsi
+    sub $48, %rdx
+
+.Lebwnt_overlap:
+    sfence
+    cmp $3, %rdx
+    jb .Lebwnt_done
+    imul $43691, %rdx, %rax
+    shr $17, %rax
+    lea (%rax, %rax, 2), %r11
+    add %r11, %rdi
+    shl $2, %rax
+    add %rax, %rsi
+    vmovdqu8  -48(%rdi), %zmm0{{%k1}}{{z}}
+    vpermd    %zmm0, %zmm16, %zmm0
+    ENC_BW_REG 0, 1, 2
+    vmovdqu64 %zmm0, -64(%rsi)
+
+.Lebwnt_done:
+    mov %rdi, %rax
+    sub %r8, %rax
+    vzeroupper
+    ret
+    YOLOW_END yolow64_encode_bw_nt
+"#
+);

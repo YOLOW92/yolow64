@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.4.0 — 2026-11-27
+
+AVX-512 kernels with a five-tier runtime dispatch, cross-OS x86-64 assembly, and AVX2 short-decode / mid-size encode tuning.
+
+### AVX-512 (new, `src/avx512/`)
+
+- Added hand-scheduled AVX-512 System V assembly for encode, strict decode, validate, MIME-76 / PEM-64 line decode and whitespace filtering:
+  - **VBMI / VBMI2** (`Avx512Vbmi`, `Avx512Vbmi2`): `vpmultishiftqb` + `vpermb` encode, `vpermt2b` 128-entry lookup decode with `vpternlogd` error accumulation, three 64 B loads per 192 B encode block, `valignd`-stitched contiguous decode stores, masked tails, non-temporal paths with 64 B-aligned peel, and `prefetchw` on the destination above 48 KiB. Short fixed-length encoders (8–128 B) and decoders (12–172 chars). `vpcompressb` whitespace filter (VBMI2) with no data-dependent branches.
+  - **BW/VL** (`Avx512Bw`, CPUs without VBMI such as Skylake-SP): 512-bit encode/decode/validate, used from 512 B upward (shorter inputs use AVX2 because of the licence downclock).
+- Dispatch is one relaxed-atomic tier in `src/cpu.rs` (`Scalar < Avx2 < Avx512Bw < Avx512Vbmi < Avx512Vbmi2`); a thread-local cap makes every tier testable on any machine.
+- Measured on AMD Zen 5: 8 KiB encode 164.6 GB/s and 16 KiB decode 101.4 GB/s (vs 145.1 / 91.4 for `base64-turbo`, 110.5 / 62.2 for `simdutf`); first in all 9 short encode and 9 short decode sizes; same-core speedup over AVX2 of 2.79–4.95× (encode) and 3.07–3.80× (decode). On Skylake-SP the BW tier is 1.27–1.95× over AVX2 from 4 KiB. See [`benchmarks/cross-arch.md`](benchmarks/cross-arch.md).
+
+### x86-64 portability
+
+- All x86-64 assembly now goes through one macro (`src/x86_asm.rs`) and `extern "sysv64"`, emitting ELF, Windows COFF and macOS Mach-O sections; constants are 64-byte aligned.
+- Removed the legacy `src/avx2/lab.rs` experiments and unused Rust bulk encoders (about 3,000 lines).
+
+### AVX2 changes
+
+- Short decode: unified return types for tail calls and a single-`vpshufb` store in `decode16`; 12 B decode measured 5.25 → 4.4 ns on i7-10700.
+- Mid-size encode: macro-fused `sub; ja` loop prologue replaces the magic-multiply block count, with JCC-erratum-safe alignment; 8 KiB encode 354.9 → 346 ns (23.69 GB/s).
+- `Codec::decode_streaming` cold benchmark extended to 7 sizes (1.17–1.39× cold speedup at 16 KiB–4 MiB).
+
+### Fixes and verification
+
+- Fixed a dispatch bug where AVX2 power-of-two tail kernels bypassed the AVX-512 BW tier for `decode_to_vec`, `append_decode` and `decode_streaming`.
+- Fixed `Codec::decode_short_slow` returning `InvalidByte { byte: 61 }` instead of `InvalidPadding` for an interior `=`.
+- New tests: all five tiers against scalar through the public API (including 49151–49153 B, 65536 B, streaming decoder chunking), exhaustive 0–255 short inputs, and a 96 KiB `PROT_NONE` guard-page test.
+- Verified on Intel Comet Lake, AMD Zen 3, AMD Zen 5 and Intel Skylake-SP hardware; `clippy -D warnings` on Linux, Windows and `aarch64-apple-darwin`.
+- Not yet measured: Intel Ice Lake / Sapphire Rapids (the 48 KiB `prefetchw` threshold was tuned on Zen 5).
+
 ## 0.3.1 — 2026-11-26
 
 Major AVX2 assembly kernel overhaul (De Morgan `vpandn` + `vpminub 63` 4-shuffle decode, anti-4K-aliasing encode, nibble-automaton MIME-76/CRLF decode), `Codec::decode_streaming`, and parallel safety fix.

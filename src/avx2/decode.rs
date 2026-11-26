@@ -1,16 +1,11 @@
-#[cfg(target_os = "linux")]
 use super::decode_asm::{
     STD_PARAMS, URL_PARAMS, yolow64_decode_mime76_std, yolow64_decode_mime76_url,
     yolow64_decode_pem64_std, yolow64_decode_pem64_url, yolow64_decode_std4,
     yolow64_decode_std4_exact, yolow64_decode_std4_nt, yolow64_decode_url4,
     yolow64_decode_url4_exact, yolow64_decode_url4_nt, yolow64_validate4,
 };
-use super::decode_short::decode44;
-#[cfg(target_os = "linux")]
-use super::decode_short::decode88;
+use super::decode_short::{decode44, decode88};
 use crate::Alphabet;
-#[cfg(all(test, target_os = "linux"))]
-use std::arch::global_asm;
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
@@ -40,7 +35,6 @@ pub(super) const URL_MEMBERSHIP: [u8; 16] = membership(true);
 ///
 /// # Safety
 /// AVX2 must be available.
-#[cfg(target_os = "linux")]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn decode_mime_lines(
     input: &[u8],
@@ -110,21 +104,18 @@ pub(crate) unsafe fn decode_mime_lines(
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn validate_bulk(input: &[u8], alphabet: Alphabet) -> bool {
     let mut at = 0usize;
-    #[cfg(target_os = "linux")]
-    {
-        let groups = input.len() / 128;
-        if groups > 0 {
-            let params = match alphabet {
-                Alphabet::Standard => &STD_PARAMS,
-                Alphabet::UrlSafe => &URL_PARAMS,
-            };
-            // SAFETY: AVX2 is available and `groups * 128 <= input.len()`.
-            let status = unsafe { yolow64_validate4(input.as_ptr(), groups, params) };
-            if status != usize::MAX {
-                return false;
-            }
-            at = groups * 128;
+    let groups = input.len() / 128;
+    if groups > 0 {
+        let params = match alphabet {
+            Alphabet::Standard => &STD_PARAMS,
+            Alphabet::UrlSafe => &URL_PARAMS,
+        };
+        // SAFETY: AVX2 is available and `groups * 128 <= input.len()`.
+        let status = unsafe { yolow64_validate4(input.as_ptr(), groups, params) };
+        if status != usize::MAX {
+            return false;
         }
+        at = groups * 128;
     }
     let low_table = match alphabet {
         Alphabet::Standard => &STANDARD_MEMBERSHIP,
@@ -152,195 +143,6 @@ pub(crate) unsafe fn validate_bulk(input: &[u8], alphabet: Alphabet) -> bool {
     _mm256_testz_si256(err, err) != 0
 }
 
-#[cfg(all(test, target_os = "linux"))]
-const fn repeat16(bytes: [u8; 16]) -> [u8; 32] {
-    let mut out = [0; 32];
-    let mut i = 0;
-    while i < 16 {
-        out[i] = bytes[i];
-        out[i + 16] = bytes[i];
-        i += 1;
-    }
-    out
-}
-
-/// Constants for the legacy hash decode loop (kept under `cfg(test)` for reference).
-#[repr(C, align(16))]
-#[cfg(all(test, target_os = "linux"))]
-pub(super) struct HashParams {
-    d_asso: [u8; 16],
-    d_vals: [u8; 16],
-    c_asso: [u8; 16],
-    c_vals: [u8; 16],
-    pair: [u8; 32],
-    quad: [u8; 32],
-    pack: [u8; 32],
-}
-
-#[cfg(all(test, target_os = "linux"))]
-const fn hash_params(
-    d_asso: [u8; 16],
-    d_vals: [u8; 16],
-    c_asso: [u8; 16],
-    c_vals: [u8; 16],
-) -> HashParams {
-    let mut pair = [0u8; 32];
-    let mut quad = [0u8; 32];
-    let mut i = 0;
-    while i < 16 {
-        pair[i * 2] = 0x40;
-        pair[i * 2 + 1] = 0x01;
-        i += 1;
-    }
-    let mut i = 0;
-    while i < 8 {
-        quad[i * 4] = 0x00;
-        quad[i * 4 + 1] = 0x10;
-        quad[i * 4 + 2] = 0x01;
-        quad[i * 4 + 3] = 0x00;
-        i += 1;
-    }
-    HashParams {
-        d_asso,
-        d_vals,
-        c_asso,
-        c_vals,
-        pair,
-        quad,
-        pack: repeat16([2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 128, 128, 128, 128]),
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-pub(super) static STD_HASH: HashParams = hash_params(
-    [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 12],
-    [0, 0, 0, 19, 4, 191, 191, 185, 185, 16, 0, 191, 0, 185, 0, 0],
-    [5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 6, 10, 10, 10, 6],
-    [
-        128, 128, 128, 207, 200, 184, 213, 166, 181, 134, 180, 128, 148, 128, 128, 128,
-    ],
-);
-
-#[cfg(all(test, target_os = "linux"))]
-unsafe extern "C" {
-    /// Decode `groups` groups of four blocks. Returns `usize::MAX` on success,
-    /// `usize::MAX - 1` on an invalid byte.
-    pub(super) fn decode_hash4(
-        src: *const u8,
-        dst: *mut u8,
-        groups: usize,
-        params: *const u8,
-    ) -> usize;
-}
-
-#[cfg(all(test, target_os = "linux"))]
-global_asm!(
-    r#"
-    .globl decode_hash4
-    .hidden decode_hash4
-    .type decode_hash4,@function
-    .p2align 5
-decode_hash4:
-    mov %rdi, %r9
-    test %rdx, %rdx
-    jz .Lhdone
-    vbroadcasti128 0(%rcx), %ymm8
-    vbroadcasti128 16(%rcx), %ymm9
-    vbroadcasti128 32(%rcx), %ymm10
-    vbroadcasti128 48(%rcx), %ymm11
-    vmovdqu 64(%rcx), %ymm12
-    vmovdqu 96(%rcx), %ymm13
-    vmovdqu 128(%rcx), %ymm14
-    vpxor %ymm15, %ymm15, %ymm15
-    .p2align 5
-.Lhloop:
-    prefetcht0 1024(%rdi)
-    prefetcht0 1088(%rdi)
-    vmovdqu 0(%rdi), %ymm0
-    vmovdqu 32(%rdi), %ymm1
-    vpsrld $3, %ymm0, %ymm4
-    vpsrld $3, %ymm1, %ymm5
-    vpshufb %ymm0, %ymm10, %ymm6
-    vpshufb %ymm1, %ymm10, %ymm7
-    vpavgb %ymm4, %ymm6, %ymm6
-    vpavgb %ymm5, %ymm7, %ymm7
-    vpshufb %ymm6, %ymm11, %ymm6
-    vpshufb %ymm7, %ymm11, %ymm7
-    vpaddsb %ymm0, %ymm6, %ymm6
-    vpaddsb %ymm1, %ymm7, %ymm7
-    vpor %ymm6, %ymm15, %ymm15
-    vpor %ymm7, %ymm15, %ymm15
-    vpshufb %ymm0, %ymm8, %ymm6
-    vpshufb %ymm1, %ymm8, %ymm7
-    vpavgb %ymm4, %ymm6, %ymm6
-    vpavgb %ymm5, %ymm7, %ymm7
-    vpshufb %ymm6, %ymm9, %ymm6
-    vpshufb %ymm7, %ymm9, %ymm7
-    vpaddb %ymm0, %ymm6, %ymm0
-    vpaddb %ymm1, %ymm7, %ymm1
-    vpmaddubsw %ymm12, %ymm0, %ymm0
-    vpmaddubsw %ymm12, %ymm1, %ymm1
-    vpmaddwd %ymm13, %ymm0, %ymm0
-    vpmaddwd %ymm13, %ymm1, %ymm1
-    vpshufb %ymm14, %ymm0, %ymm0
-    vpshufb %ymm14, %ymm1, %ymm1
-    vmovdqu %xmm0, 0(%rsi)
-    vextracti128 $1, %ymm0, 12(%rsi)
-    vmovdqu %xmm1, 24(%rsi)
-    vextracti128 $1, %ymm1, 36(%rsi)
-
-    vmovdqu 64(%rdi), %ymm2
-    vmovdqu 96(%rdi), %ymm3
-    vpsrld $3, %ymm2, %ymm4
-    vpsrld $3, %ymm3, %ymm5
-    vpshufb %ymm2, %ymm10, %ymm6
-    vpshufb %ymm3, %ymm10, %ymm7
-    vpavgb %ymm4, %ymm6, %ymm6
-    vpavgb %ymm5, %ymm7, %ymm7
-    vpshufb %ymm6, %ymm11, %ymm6
-    vpshufb %ymm7, %ymm11, %ymm7
-    vpaddsb %ymm2, %ymm6, %ymm6
-    vpaddsb %ymm3, %ymm7, %ymm7
-    vpor %ymm6, %ymm15, %ymm15
-    vpor %ymm7, %ymm15, %ymm15
-    vpshufb %ymm2, %ymm8, %ymm6
-    vpshufb %ymm3, %ymm8, %ymm7
-    vpavgb %ymm4, %ymm6, %ymm6
-    vpavgb %ymm5, %ymm7, %ymm7
-    vpshufb %ymm6, %ymm9, %ymm6
-    vpshufb %ymm7, %ymm9, %ymm7
-    vpaddb %ymm2, %ymm6, %ymm2
-    vpaddb %ymm3, %ymm7, %ymm3
-    vpmaddubsw %ymm12, %ymm2, %ymm2
-    vpmaddubsw %ymm12, %ymm3, %ymm3
-    vpmaddwd %ymm13, %ymm2, %ymm2
-    vpmaddwd %ymm13, %ymm3, %ymm3
-    vpshufb %ymm14, %ymm2, %ymm2
-    vpshufb %ymm14, %ymm3, %ymm3
-    vmovdqu %xmm2, 48(%rsi)
-    vextracti128 $1, %ymm2, 60(%rsi)
-    vmovdqu %xmm3, 72(%rsi)
-    vextracti128 $1, %ymm3, 84(%rsi)
-    add $128, %rdi
-    add $96, %rsi
-    dec %rdx
-    jnz .Lhloop
-    vpmovmskb %ymm15, %eax
-    test %eax, %eax
-    jnz .Lherr
-.Lhdone:
-    mov $-1, %rax
-    vzeroupper
-    ret
-.Lherr:
-    mov $-2, %rax
-    vzeroupper
-    ret
-    .size decode_hash4, .-decode_hash4
-"#,
-    options(att_syntax)
-);
-
 pub(super) const HIGH_LUT_DM: [i8; 16] =
     [1, 2, 4, 8, 16, 32, 64, -128, -1, -1, -1, -1, -1, -1, -1, -1];
 pub(super) const ROLL_STD_MINUB: [i8; 16] =
@@ -364,7 +166,6 @@ pub(super) unsafe fn first_bad_lane256(bad: __m256i) -> usize {
     mask.trailing_zeros() as usize
 }
 
-#[cfg(target_os = "linux")]
 #[inline]
 pub(super) unsafe fn decode_bulk4(
     src: *const u8,
@@ -412,41 +213,22 @@ pub(crate) unsafe fn decode_hash4_tail44(
     if output.len() < total_out {
         return Err(crate::Error::OutputTooSmall);
     }
-    #[cfg(target_os = "linux")]
-    {
-        let status = decode_bulk4(
-            input.as_ptr(),
-            output.as_mut_ptr().cast(),
-            groups,
-            alphabet,
-            true,
-            streaming,
-        );
-        if status != usize::MAX {
-            let offset = first_invalid(&input[..head_in], alphabet);
-            let byte = input[offset];
-            return Err(if byte == b'=' {
-                crate::Error::InvalidPadding
-            } else {
-                crate::Error::InvalidByte { byte, offset }
-            });
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = streaming;
-        if let Err(offset) =
-            decode_with(&input[..head_in], &mut output[..head_out], alphabet, false)
-        {
-            return Err(if input[offset] == b'=' {
-                crate::Error::InvalidPadding
-            } else {
-                crate::Error::InvalidByte {
-                    byte: input[offset],
-                    offset,
-                }
-            });
-        }
+    let status = decode_bulk4(
+        input.as_ptr(),
+        output.as_mut_ptr().cast(),
+        groups,
+        alphabet,
+        true,
+        streaming,
+    );
+    if status != usize::MAX {
+        let offset = first_invalid(&input[..head_in], alphabet);
+        let byte = input[offset];
+        return Err(if byte == b'=' {
+            crate::Error::InvalidPadding
+        } else {
+            crate::Error::InvalidByte { byte, offset }
+        });
     }
     decode44(
         &input[head_in..],
@@ -465,7 +247,7 @@ pub(crate) unsafe fn decode_hash4_tail44(
 
 /// Decode `groups * 128 + 88` padded base64 characters (`groups >= 1`) to
 /// `groups * 96 + 64` bytes in one call.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(target_arch = "x86_64")]
 #[allow(unsafe_op_in_unsafe_fn)]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn decode_hash4_tail88(
@@ -634,7 +416,6 @@ pub(crate) unsafe fn decode_any_with(
     alphabet: Alphabet,
     streaming: bool,
 ) -> Result<usize, usize> {
-    #[cfg(target_os = "linux")]
     let start_block = if input.len() >= 128 {
         let groups = input.len() / 128;
         let head_in = groups * 128;
@@ -662,29 +443,10 @@ pub(crate) unsafe fn decode_any_with(
     } else {
         0usize
     };
-    #[cfg(not(target_os = "linux"))]
-    let start_block = {
-        let _ = streaming;
-        0usize
-    };
     match alphabet {
         Alphabet::Standard => unsafe { decode_any_tail::<false>(input, output, start_block) },
         Alphabet::UrlSafe => unsafe { decode_any_tail::<true>(input, output, start_block) },
     }
-}
-
-/// Decode a whitespace-free prefix whose length is a multiple of four (cached).
-///
-/// # Safety
-/// Same as [`decode_any_with`].
-#[cfg(test)]
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn decode_any(
-    input: &[u8],
-    output: &mut [MaybeUninit<u8>],
-    alphabet: Alphabet,
-) -> Result<usize, usize> {
-    unsafe { decode_any_with(input, output, alphabet, false) }
 }
 
 /// First non-alphabet byte, used only when a speculative vector loop detects
@@ -845,7 +607,6 @@ pub(crate) unsafe fn decode_with(
     let blocks = input.len() / 32;
     // Dispatch the 4-block assembly loop BEFORE materializing any Rust-side
     // vector constants so exact multiples of 128 bytes skip dead setup.
-    #[cfg(target_os = "linux")]
     let block = if blocks >= 4 {
         let groups = blocks / 4;
         let has_slack = groups * 4 < blocks || output.len() >= groups * 96 + 4;
@@ -875,27 +636,8 @@ pub(crate) unsafe fn decode_with(
     } else {
         0usize
     };
-    #[cfg(not(target_os = "linux"))]
-    let block = {
-        let _ = streaming;
-        0usize
-    };
     match alphabet {
         Alphabet::Standard => unsafe { decode_blocks_tail::<false>(input, output, block, blocks) },
         Alphabet::UrlSafe => unsafe { decode_blocks_tail::<true>(input, output, block, blocks) },
     }
-}
-
-/// Decode complete blocks of 32 alphabet bytes to 24 bytes (cached).
-///
-/// # Safety
-/// Same as [`decode_with`].
-#[cfg(test)]
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn decode(
-    input: &[u8],
-    output: &mut [MaybeUninit<u8>],
-    alphabet: Alphabet,
-) -> Result<usize, usize> {
-    unsafe { decode_with(input, output, alphabet, false) }
 }

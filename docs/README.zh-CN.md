@@ -13,17 +13,18 @@
 
 </div>
 
-![yolow64 v0.3.1 性能总览](figures/hero-benchmark.svg)
+![yolow64 性能总览（Intel i7-10700，AVX2，测于 v0.3.1）](figures/hero-benchmark.svg)
 
 ---
 
 ## 核心亮点
 
+- **AVX-512 内核（0.4 新增）**：运行时分派的 VBMI2 / VBMI / BW 三档实现（`src/avx512/`，`vpmultishiftqb` + `vpermb` 编码、`vpermt2b` 解码、无分支 `vpcompressb` 空白过滤）。在 AMD Zen 5 上：8 KiB 编码 **164.6 GB/s**、16 KiB 解码 **101.4 GB/s**（`base64-turbo` 为 145.1 / 91.4，`simdutf` 为 110.5 / 62.2），短编码与短解码 9 个尺寸全部第一，同一核心上为 AVX2 路径的 2.8–4.9 倍；在 Skylake-SP（AVX-512 BW，无 VBMI）上自 4 KiB 起为 AVX2 的 1.27–1.95 倍。细节与限制见 [`benchmarks/cross-arch.md`](../benchmarks/cross-arch.md)。
 - **短输入编解码全尺寸第一（18 / 18 项，8 B – 128 B）**：手写 AVX2 短编码器与专属短解码内核（`decode12`、`decode24`、`decode44`、`decode88` 与单遍直线 `decode172`），配合无填充精确长度直通路径（`16 / 32 / 64 / 128` 字符），在 8 库横评的全部 9 个短解码与 9 个短编码尺寸中均排名第 1（`8 B` 解码 **4.82 ns**、`64 B` 解码 **7.46 ns**、`128 B` 解码 **10.34 ns**；`12 B` 编码 **5.60 ns**、`64 B` 编码 **7.84 ns**、`128 B` 编码 **11.34 ns**）。
 - **全量校验大块解码全尺寸第一（8 KiB – 4 MiB）**：手写 4-shuffle AVX2 System V 汇编内核（`decode_asm.rs`）通过 De Morgan 恒等式 `vpandn` 单指令全域校验、Standard 字母表单调分离 `vpminub 63` 夹紧（每 32 B 仅 4 次 `vpshufb` / 12 向量 ALU uops）以及不抢占 Port 5 的无符号饱和 `vpaddusb` 误差树，在 **100% 校验每个数据块及末尾填充位**的前提下，于 8 KiB–1 MiB 全程保持 **21.1–21.7 GB/s**，4 MiB 达 **18.56 GB/s**。
 - **CRLF / MIME-76 宽容解码全尺寸第一（4 KiB – 4 MiB）**：基于半字节自动机的 2 指令 `vpshufb` 空白分类与 2 行 MIME-76 融合尾部打包（2 行 -> 5 YMM 块），在 4 KiB–1 MiB 实测达 **12.8–15.8 GB/s**（较 `encodify` 快 **1.5–1.6×**，较 `simdutf` 快 **1.6–2.0×**）。
 - **23.45 GB/s 峰值编码 + 缓存感知非临时流式写入**：抗伪 4K Aliasing 的手写 AVX2 汇编编码内核（`encode_asm.rs`）达 **23.45 GB/s**（16 KiB）/ **23.36 GB/s**（64 KiB）/ **22.53 GB/s**（1 MiB）；工作集超 `3/7` LLC 时自动切换非临时存储，`encode_streaming` 与新增的 `decode_streaming` 为一次性冷缓冲区提供 **1.45–1.62×** 加速，`encode_to_writer` 通过固定 64 KiB 缓冲块严格控制峰值 RSS。
-- **独立硬件特性分派 & 零运行时依赖**：运行时仅依赖 Rust 标准库（`std`）。`AVX2` 与 `BMI2` 通过 `OnceLock` 独立检测，绝不在仅支持 AVX2 的处理器上触发非法 `pext` 指令；同时内置 `AArch64 NEON` 与通用标量回退路径，保证完全一致的字节输出与错误偏移。
+- **独立硬件特性分派 & 零运行时依赖**：运行时仅依赖 Rust 标准库（`std`）。CPU 只分类一次为单一档位（AVX-512 VBMI2 > VBMI > BW > AVX2 > 标量），`BMI2` 独立检测，绝不在不支持的处理器上触发非法指令；同时内置 `AArch64 NEON` 与通用标量回退路径，保证完全一致的字节输出与错误偏移。
 
 ---
 
@@ -31,14 +32,14 @@
 
 ```toml
 [dependencies]
-yolow64 = "0.3"
+yolow64 = "0.4"
 ```
 
 如需启用缓存感知的多线程并行编解码：
 
 ```toml
 [dependencies]
-yolow64 = { version = "0.3", features = ["parallel"] }
+yolow64 = { version = "0.4", features = ["parallel"] }
 ```
 
 ---
@@ -97,9 +98,26 @@ fn main() -> Result<(), yolow64::Error> {
 
 ---
 
-## 性能实测（v0.3.1）
+## 性能实测
 
-所有 8 库对比均于 2026-11-26 在同一台机器、同一确定性输入与 64 字节对齐的复用缓冲区上重测完成（`Intel Core i7-10700` Comet Lake，AVX2 + BMI2，无 AVX-512，Linux x86-64，Rust 1.99.0，`lto = "fat"`，`codegen-units = 1`，通过 `taskset -c 4` 绑核）。完整的复现命令、每轮原始 CSV 与硬件计数器报告见 [`benchmarks/README.md`](../benchmarks/README.md) 与 [`research/`](../research/README.md)。
+### AVX-512 与其他 CPU（v0.4.0）
+
+AMD EPYC Zen 5（AVX-512 VBMI/VBMI2）单核严格编解码，单位 GB/s，越高越好，三项依次为 `yolow64` / `base64-turbo` / `simdutf`，加粗为最快。
+
+| 输入 | 编码 | 解码 |
+|---:|---|---|
+| **1536 B** | **129.1** / 64.8 / 71.5 | **97.6** / 43.4 / 41.5 |
+| **8 KiB** | **164.6** / 145.1 / 110.5 | **98.3** / 91.6 / 58.3 |
+| **16 KiB** | **163.0** / 146.6 / 130.8 | **101.4** / 91.4 / 62.2 |
+| **64 KiB** | 81.0 / **84.8** / 85.0 | 82.5 / **89.4** / 65.5 |
+| **1 MiB** | **54.9** / 47.3 / 52.4 | **54.9** / 47.5 / 49.3 |
+| **4 MiB** | **40.9** / 34.1 / 27.3 | 39.5 / 40.3 / **43.7** |
+
+Skylake-SP（BW 档）自 4 KiB 起为 AVX2 的 1.27–1.95 倍（该档位仅在 512 B 及以上启用）。Zen 3（AVX2 档）在全部 9 个短解码尺寸上第一，多数大块尺寸领先，个别例外见 [`benchmarks/cross-arch.md`](../benchmarks/cross-arch.md)。Zen 5 与 Skylake-SP 数据为云主机单次会话中位数，1 MiB 以上噪声较大。
+
+### Intel i7-10700（AVX2）8 库横评，测于 v0.3.1
+
+以下表格测于 v0.3.1；v0.4.0 对 AVX2 路径只做了[更新日志](../CHANGELOG.md)中列出的短解码与中等长度编码调整。所有 8 库对比均于 2026-11-26 在同一台机器、同一确定性输入与 64 字节对齐的复用缓冲区上重测完成（`Intel Core i7-10700` Comet Lake，AVX2 + BMI2，无 AVX-512，Linux x86-64，Rust 1.99.0，`lto = "fat"`，`codegen-units = 1`，通过 `taskset -c 4` 绑核）。完整的复现命令、每轮原始 CSV 与硬件计数器报告见 [`benchmarks/README.md`](../benchmarks/README.md) 与 [`research/`](../research/README.md)。
 
 ### 1. 短输入延迟（8 B – 128 B，ns/call，越低越好）
 

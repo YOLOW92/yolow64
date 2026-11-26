@@ -13,12 +13,33 @@ use super::decode::{
     first_bad_lane128, first_bad_lane256, first_invalid,
 };
 
+#[cold]
+#[inline(never)]
+fn short_error(input: &[u8], offset: usize) -> crate::Error {
+    let byte = input[offset];
+    if byte == b'=' {
+        crate::Error::InvalidPadding
+    } else {
+        crate::Error::InvalidByte { byte, offset }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn short_first_invalid(input: &[u8], alphabet: Alphabet) -> crate::Error {
+    let offset = first_invalid(input, alphabet);
+    short_error(input, offset)
+}
+
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn decode16_impl<const URL: bool>(
-    input: &[u8; 16],
+    input: &[u8],
     output: &mut [MaybeUninit<u8>],
-) -> Result<(), usize> {
+) -> Result<usize, crate::Error> {
+    if output.len() < 12 {
+        return Err(crate::Error::OutputTooSmall);
+    }
     let low_table = if URL {
         &URL_MEMBERSHIP
     } else {
@@ -40,9 +61,6 @@ unsafe fn decode16_impl<const URL: bool>(
     let v_lo = _mm_shuffle_epi8(low_lut, bytes);
     let v_hi = _mm_shuffle_epi8(high_lut, high);
     let bad = _mm_andnot_si128(v_lo, v_hi);
-    if _mm_testz_si128(bad, bad) == 0 {
-        return Err(unsafe { first_bad_lane128(bad) });
-    }
     let values = if URL {
         let index = _mm_sub_epi8(high, _mm_cmpgt_epi8(bytes, _mm_set1_epi8(94)));
         _mm_add_epi8(bytes, _mm_shuffle_epi8(roll_lut, index))
@@ -54,15 +72,15 @@ unsafe fn decode16_impl<const URL: bool>(
     let groups = _mm_madd_epi16(pairs, _mm_set1_epi32(0x0001_1000));
     let shuffle = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
     let packed = _mm_shuffle_epi8(groups, shuffle);
-    // SAFETY: the caller guarantees 12 output bytes.
+    if _mm_testz_si128(bad, bad) == 0 {
+        return Err(short_error(input, unsafe { first_bad_lane128(bad) }));
+    }
+    // SAFETY: output.len() >= 12 checked above.
     unsafe {
         _mm_storel_epi64(output.as_mut_ptr().cast(), packed);
-        _mm_storeu_si32(
-            output.as_mut_ptr().add(8).cast(),
-            _mm_srli_si128::<8>(packed),
-        );
+        (output.as_mut_ptr().add(8) as *mut i32).write_unaligned(_mm_extract_epi32::<2>(packed));
     }
-    Ok(())
+    Ok(12)
 }
 
 /// Decode exactly `N * 32` alphabet bytes to `N * 24` bytes with zero loop
@@ -72,7 +90,10 @@ unsafe fn decode16_impl<const URL: bool>(
 unsafe fn decode_fixed_impl<const URL: bool, const N: usize>(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
-) -> Result<(), usize> {
+) -> Result<usize, crate::Error> {
+    if output.len() < N * 24 {
+        return Err(crate::Error::OutputTooSmall);
+    }
     let low_table = if URL {
         &URL_MEMBERSHIP
     } else {
@@ -145,21 +166,21 @@ unsafe fn decode_fixed_impl<const URL: bool, const N: usize>(
         } else {
             Alphabet::Standard
         };
-        return Err(first_invalid(&input[..N * 32], alphabet));
+        return Err(short_first_invalid(&input[..N * 32], alphabet));
     }
-    Ok(())
+    Ok(N * 24)
 }
 
 /// Decode exactly 32 alphabet bytes to 24 bytes (straight-line 1-YMM).
 ///
 /// # Safety
-/// AVX2 must be available, `input.len() >= 32`, and `output.len() >= 24`.
+/// AVX2 must be available and `input.len() >= 32`.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn decode32(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
     alphabet: Alphabet,
-) -> Result<(), usize> {
+) -> Result<usize, crate::Error> {
     match alphabet {
         Alphabet::Standard => unsafe { decode_fixed_impl::<false, 1>(input, output) },
         Alphabet::UrlSafe => unsafe { decode_fixed_impl::<true, 1>(input, output) },
@@ -169,13 +190,13 @@ pub(crate) unsafe fn decode32(
 /// Decode exactly 64 alphabet bytes to 48 bytes (straight-line 2-YMM).
 ///
 /// # Safety
-/// AVX2 must be available, `input.len() >= 64`, and `output.len() >= 48`.
+/// AVX2 must be available and `input.len() >= 64`.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn decode64(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
     alphabet: Alphabet,
-) -> Result<(), usize> {
+) -> Result<usize, crate::Error> {
     match alphabet {
         Alphabet::Standard => unsafe { decode_fixed_impl::<false, 2>(input, output) },
         Alphabet::UrlSafe => unsafe { decode_fixed_impl::<true, 2>(input, output) },
@@ -185,13 +206,13 @@ pub(crate) unsafe fn decode64(
 /// Decode exactly 128 alphabet bytes to 96 bytes (straight-line 4-YMM).
 ///
 /// # Safety
-/// AVX2 must be available, `input.len() >= 128`, and `output.len() >= 96`.
+/// AVX2 must be available and `input.len() >= 128`.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn decode128(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
     alphabet: Alphabet,
-) -> Result<(), usize> {
+) -> Result<usize, crate::Error> {
     match alphabet {
         Alphabet::Standard => unsafe { decode_fixed_impl::<false, 4>(input, output) },
         Alphabet::UrlSafe => unsafe { decode_fixed_impl::<true, 4>(input, output) },
@@ -201,13 +222,13 @@ pub(crate) unsafe fn decode128(
 /// Decode exactly 16 alphabet bytes into 12 bytes, validating them.
 ///
 /// # Safety
-/// AVX2 must be available. `output` must hold 12 bytes.
+/// AVX2 must be available and `input.len() >= 16`.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn decode16(
-    input: &[u8; 16],
+    input: &[u8],
     output: &mut [MaybeUninit<u8>],
     alphabet: Alphabet,
-) -> Result<(), usize> {
+) -> Result<usize, crate::Error> {
     match alphabet {
         Alphabet::Standard => unsafe { decode16_impl::<false>(input, output) },
         Alphabet::UrlSafe => unsafe { decode16_impl::<true>(input, output) },

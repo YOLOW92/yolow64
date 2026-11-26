@@ -12,7 +12,9 @@ use std::time::Instant;
 
 const SIZES: &[usize] = &[
     4 * 1024,
+    16 * 1024,
     64 * 1024,
+    256 * 1024,
     1024 * 1024,
     4 * 1024 * 1024,
     16 * 1024 * 1024,
@@ -92,23 +94,41 @@ fn main() {
         let step = step.max(1);
         let iters = (32 * 1024 * 1024 / size).clamp(4, 8192);
 
-        for mode in ["warm", "cold"] {
+        for (mode, streaming) in [
+            ("warm", false),
+            ("cold", false),
+            ("warm-stream", true),
+            ("cold-stream", true),
+        ] {
             let mut ns_samples = Vec::with_capacity(ROUNDS);
             let mut cycle_samples = Vec::with_capacity(ROUNDS);
             for round in 0..ROUNDS {
-                let mut slot = if mode == "warm" { 0 } else { round % count };
+                let mut slot = if mode.starts_with("warm") {
+                    0
+                } else {
+                    round % count
+                };
                 let start_t = Instant::now();
                 // SAFETY: `_rdtsc` is available on x86_64.
                 let start_c = unsafe { std::arch::x86_64::_rdtsc() };
                 for _ in 0..iters {
-                    let written = yolow64::STANDARD
-                        .decode(
-                            black_box(input.slice(slot)),
-                            black_box(output.slice_mut(slot)),
-                        )
-                        .unwrap();
+                    let written = if streaming {
+                        yolow64::STANDARD
+                            .decode_streaming(
+                                black_box(input.slice(slot)),
+                                black_box(output.slice_mut(slot)),
+                            )
+                            .unwrap()
+                    } else {
+                        yolow64::STANDARD
+                            .decode(
+                                black_box(input.slice(slot)),
+                                black_box(output.slice_mut(slot)),
+                            )
+                            .unwrap()
+                    };
                     black_box(written);
-                    if mode == "cold" {
+                    if mode.starts_with("cold") {
                         slot = (slot + step) % count;
                     }
                 }

@@ -10,12 +10,15 @@ The generated Rust documentation (`cargo doc --no-deps --open`) is the authorita
 
 ## CPU features and fallback
 
-AVX2 and BMI2 are independent CPU features and are detected separately at
-runtime. The BMI2 `pext` tails used by some short decode lengths run only when
-**both** AVX2 and BMI2 are present. A CPU with AVX2 but without BMI2 takes the
-AVX2/scalar fallback and never executes `pext`; a CPU without AVX2 takes the
-scalar path. The same decoded bytes and the same validation rules are used on
-every path.
+On x86-64 the CPU is classified once into a single tier (`src/cpu.rs`), from
+fastest to slowest: AVX-512 VBMI2, AVX-512 VBMI, AVX-512 BW/VL, AVX2, scalar.
+Every AVX-512 tier also requires AVX2 and POPCNT. The AVX-512 BW tier (CPUs
+without VBMI, such as Skylake-SP) is used from 512 B upward because shorter
+inputs do not repay the frequency licence; shorter inputs take the AVX2 path.
+AVX2 and BMI2 are independent CPU features and are detected separately. The
+BMI2 `pext` tails used by some short decode lengths run only when **both** AVX2
+and BMI2 are present. A CPU without AVX2 takes the scalar path. The same
+decoded bytes and the same validation rules are used on every path.
 
 ![CPU dispatch and fallback](figures/cpu-dispatch.svg)
 
