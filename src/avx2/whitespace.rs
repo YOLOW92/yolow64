@@ -1,4 +1,9 @@
 //! AVX2 whitespace detection and filtering kernels.
+//!
+//! Uses Langdale & Lemire's `simdjson` (VLDB 2019) single-`vpshufb` nibble LUT
+//! to classify ASCII space (`0x20`), tab (`0x09`), LF (`0x0A`), and CR (`0x0D`)
+//! in 2 vector instructions (`vpshufb` + `vpcmpeqb`) instead of 7 (`4×cmpeq + 3×or`),
+//! paired with branchless 8-byte `pshufb` compaction.
 
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
@@ -38,6 +43,18 @@ const fn compaction_counts() -> [u8; 256] {
 static COMPACTION: [[u8; 8]; 256] = compaction_table();
 static COMPACTION_COUNT: [u8; 256] = compaction_counts();
 
+/// Build the 256-bit nibble classification table for `{' ', '\t', '\n', '\r'}`.
+/// For every byte `b in 0..=255`, `vpshufb(ws_lut, b) == b` iff `b` is one of
+/// those four ASCII whitespace bytes.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn ws_lut() -> __m256i {
+    _mm256_setr_epi8(
+        0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x0a, 0, 0, 0x0d, 0, 0, //
+        0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x0a, 0, 0, 0x0d, 0, 0,
+    )
+}
+
 /// Returns the first `=` byte, and (when `whitespace` is true) the first
 /// ASCII space, tab, CR or LF. Used by the streaming decoder to decide whether
 /// a chunk can take the bulk path without a scalar pre-scan.
@@ -47,32 +64,72 @@ static COMPACTION_COUNT: [u8; 256] = compaction_counts();
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn first_special(input: &[u8], whitespace: bool) -> Option<usize> {
     let eq = _mm256_set1_epi8(b'=' as i8);
-    let space = _mm256_set1_epi8(b' ' as i8);
-    let tab = _mm256_set1_epi8(b'\t' as i8);
-    let cr = _mm256_set1_epi8(b'\r' as i8);
-    let lf = _mm256_set1_epi8(b'\n' as i8);
     let mut at = 0usize;
-    while input.len() - at >= 32 {
-        // SAFETY: the loop condition guarantees 32 readable bytes.
-        let bytes = unsafe { _mm256_loadu_si256(input.as_ptr().add(at).cast()) };
-        let mut matches = _mm256_cmpeq_epi8(bytes, eq);
-        if whitespace {
-            matches = _mm256_or_si256(
-                matches,
-                _mm256_or_si256(
-                    _mm256_cmpeq_epi8(bytes, space),
-                    _mm256_or_si256(
-                        _mm256_cmpeq_epi8(bytes, tab),
-                        _mm256_or_si256(_mm256_cmpeq_epi8(bytes, cr), _mm256_cmpeq_epi8(bytes, lf)),
-                    ),
-                ),
+    if !whitespace {
+        while input.len() - at >= 64 {
+            // SAFETY: loop condition guarantees 64 readable bytes.
+            let b0 = unsafe { _mm256_loadu_si256(input.as_ptr().add(at).cast()) };
+            let b1 = unsafe { _mm256_loadu_si256(input.as_ptr().add(at + 32).cast()) };
+            let m0 = _mm256_cmpeq_epi8(b0, eq);
+            let m1 = _mm256_cmpeq_epi8(b1, eq);
+            let any = _mm256_or_si256(m0, m1);
+            if _mm256_testz_si256(any, any) == 0 {
+                let k0 = _mm256_movemask_epi8(m0) as u32;
+                if k0 != 0 {
+                    return Some(at + k0.trailing_zeros() as usize);
+                }
+                let k1 = _mm256_movemask_epi8(m1) as u32;
+                return Some(at + 32 + k1.trailing_zeros() as usize);
+            }
+            at += 64;
+        }
+        while input.len() - at >= 32 {
+            // SAFETY: loop condition guarantees 32 readable bytes.
+            let bytes = unsafe { _mm256_loadu_si256(input.as_ptr().add(at).cast()) };
+            let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, eq)) as u32;
+            if mask != 0 {
+                return Some(at + mask.trailing_zeros() as usize);
+            }
+            at += 32;
+        }
+    } else {
+        let lut = unsafe { ws_lut() };
+        while input.len() - at >= 64 {
+            // SAFETY: loop condition guarantees 64 readable bytes.
+            let b0 = unsafe { _mm256_loadu_si256(input.as_ptr().add(at).cast()) };
+            let b1 = unsafe { _mm256_loadu_si256(input.as_ptr().add(at + 32).cast()) };
+            let m0 = _mm256_or_si256(
+                _mm256_cmpeq_epi8(b0, eq),
+                _mm256_cmpeq_epi8(b0, _mm256_shuffle_epi8(lut, b0)),
             );
+            let m1 = _mm256_or_si256(
+                _mm256_cmpeq_epi8(b1, eq),
+                _mm256_cmpeq_epi8(b1, _mm256_shuffle_epi8(lut, b1)),
+            );
+            let any = _mm256_or_si256(m0, m1);
+            if _mm256_testz_si256(any, any) == 0 {
+                let k0 = _mm256_movemask_epi8(m0) as u32;
+                if k0 != 0 {
+                    return Some(at + k0.trailing_zeros() as usize);
+                }
+                let k1 = _mm256_movemask_epi8(m1) as u32;
+                return Some(at + 32 + k1.trailing_zeros() as usize);
+            }
+            at += 64;
         }
-        let mask = _mm256_movemask_epi8(matches) as u32;
-        if mask != 0 {
-            return Some(at + mask.trailing_zeros() as usize);
+        while input.len() - at >= 32 {
+            // SAFETY: loop condition guarantees 32 readable bytes.
+            let bytes = unsafe { _mm256_loadu_si256(input.as_ptr().add(at).cast()) };
+            let matches = _mm256_or_si256(
+                _mm256_cmpeq_epi8(bytes, eq),
+                _mm256_cmpeq_epi8(bytes, _mm256_shuffle_epi8(lut, bytes)),
+            );
+            let mask = _mm256_movemask_epi8(matches) as u32;
+            if mask != 0 {
+                return Some(at + mask.trailing_zeros() as usize);
+            }
+            at += 32;
         }
-        at += 32;
     }
     for (i, &b) in input[at..].iter().enumerate() {
         if b == b'=' || (whitespace && matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
@@ -95,20 +152,11 @@ pub(crate) unsafe fn filter_whitespace(
     // are removed; input and output are disjoint safe references.
     let count = input.len().min(output.len());
     let (mut read, mut written) = (0, 0);
-    let space = _mm256_set1_epi8(b' ' as i8);
-    let tab = _mm256_set1_epi8(b'\t' as i8);
-    let cr = _mm256_set1_epi8(b'\r' as i8);
-    let lf = _mm256_set1_epi8(b'\n' as i8);
+    let lut = unsafe { ws_lut() };
     while count - read >= 32 {
         // SAFETY: the loop ensures 32 readable input bytes remain.
         let bytes = unsafe { _mm256_loadu_si256(input.as_ptr().add(read).cast()) };
-        let matches = _mm256_or_si256(
-            _mm256_or_si256(
-                _mm256_cmpeq_epi8(bytes, space),
-                _mm256_cmpeq_epi8(bytes, tab),
-            ),
-            _mm256_or_si256(_mm256_cmpeq_epi8(bytes, cr), _mm256_cmpeq_epi8(bytes, lf)),
-        );
+        let matches = _mm256_cmpeq_epi8(bytes, _mm256_shuffle_epi8(lut, bytes));
         let mut mask = _mm256_movemask_epi8(matches) as u32;
         if mask == 0 {
             // SAFETY: at most `read` bytes were written so far, and the
@@ -116,37 +164,27 @@ pub(crate) unsafe fn filter_whitespace(
             unsafe { _mm256_storeu_si256(output.as_mut_ptr().add(written).cast(), bytes) };
             written += 32;
         } else if output.len() - written >= 32 {
-            // Rule 1: compact eight bytes at a time with a 2 KiB shuffle
-            // table. The table moves non-whitespace bytes to the low lanes;
-            // the count table supplies the advance. Stores are eight bytes,
-            // which is always in bounds because a full 32-byte block of
-            // output space remains.
-            let mut lane = 0usize;
-            while lane < 4 {
-                let lane_mask = (mask >> (lane * 8)) & 0xff;
-                // SAFETY: this lane is inside the current 32-byte input block,
-                // and the output has at least 32 bytes of space.
-                let chunk = unsafe { _mm_loadl_epi64(input.as_ptr().add(read + lane * 8).cast()) };
-                if lane_mask == 0 {
-                    // SAFETY: the destination is inside the block's 32-byte
-                    // output reservation.
-                    unsafe {
-                        _mm_storel_epi64(output.as_mut_ptr().add(written).cast(), chunk);
-                    }
-                    written += 8;
-                } else {
-                    let shuffle = COMPACTION[lane_mask as usize];
-                    // SAFETY: `shuffle` is eight bytes; loadl zero-extends it.
-                    let shuffle = unsafe { _mm_loadl_epi64(shuffle.as_ptr().cast()) };
-                    let packed = _mm_shuffle_epi8(chunk, shuffle);
-                    // SAFETY: the destination is inside the block's output
-                    // reservation; the store always writes eight bytes.
-                    unsafe {
-                        _mm_storel_epi64(output.as_mut_ptr().add(written).cast(), packed);
-                    }
-                    written += COMPACTION_COUNT[lane_mask as usize] as usize;
+            // Branchless 8-byte compaction directly from the already-loaded
+            // YMM register (no redundant input loads, no branch mispredicts).
+            let lo128 = _mm256_castsi256_si128(bytes);
+            let hi128 = _mm256_extracti128_si256::<1>(bytes);
+            let chunks = [
+                lo128,
+                _mm_srli_si128::<8>(lo128),
+                hi128,
+                _mm_srli_si128::<8>(hi128),
+            ];
+            for (lane, chunk) in chunks.into_iter().enumerate() {
+                let lane_mask = ((mask >> (lane * 8)) & 0xff) as usize;
+                // SAFETY: `lane_mask < 256` and COMPACTION entries are 8 bytes.
+                let shuffle = unsafe { _mm_loadl_epi64(COMPACTION.as_ptr().add(lane_mask).cast()) };
+                let packed = _mm_shuffle_epi8(chunk, shuffle);
+                // SAFETY: at least 32 bytes remain in output and each lane
+                // writes 8 bytes within the 32-byte reservation.
+                unsafe {
+                    _mm_storel_epi64(output.as_mut_ptr().add(written).cast(), packed);
                 }
-                lane += 1;
+                written += COMPACTION_COUNT[lane_mask] as usize;
             }
         } else {
             // Near the end of the caller's output there may not be room for

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.1 — 2026-11-26
+
+Major AVX2 assembly kernel overhaul (De Morgan `vpandn` + `vpminub 63` 4-shuffle decode, anti-4K-aliasing encode, nibble-automaton MIME-76/CRLF decode), `Codec::decode_streaming`, and parallel safety fix.
+
+### Decode & Validation Kernels
+
+- Replaced the 5-shuffle bulk decode loop with hand-scheduled 4-shuffle AVX2 System V assembly kernels in `src/avx2/decode_asm.rs`:
+  - Applies De Morgan's identity `bad = (~V) & H = vpandn(V, H)` for single-instruction full-domain validation across all 256 byte values.
+  - Uses unsigned saturation clamp `vpminub(raw, 63)` on the Standard alphabet to map `'/'` (`66 -> 63`) in one Port 0/1 cycle, cutting Port 5 `vpshufb` pressure from 5 to 4 per 32-byte block and total vector ALU demand to 12 uops (4.0 cycles/block theoretical floor).
+  - Isolates error accumulation onto Port 0/1 via saturating `vpaddusb` instead of `vpor` to prevent Port 5 contention.
+  - Sustains **21.13–21.69 GB/s** across 8 KiB–1 MiB and **18.56 GB/s** at 4 MiB under 100% block validation (outperforming v0.3.0 by 5.3%–8.5%, and even exceeding default 25%-check `Turbo-Base64` from 256 KiB upward).
+- Split dedicated fixed-length short decoders into `src/avx2/decode_short.rs`, flattened `Codec::decode` short dispatch, and added straight-line `decode172` (128 B payload):
+  - Retains **#1 across all 9 short decode sizes (8 B – 128 B)** while cutting latency by 11%–34% across 8/9 sizes (`8 B: 4.82 ns`, `24 B: 5.50 ns`, `32 B: 5.91 ns`, `48 B: 6.91 ns`, `64 B: 7.46 ns`, `96 B: 8.66 ns`, `128 B: 10.34 ns`).
+- Rewrote `src/avx2/whitespace.rs` with a nibble-automaton `vpshufb` whitespace classifier and fused two-line MIME-76 tail packing (2 lines -> 5 YMM blocks), lifting CRLF-tolerant decode by **68%–81%** (`4 KiB: 12.8 GB/s`, `64 KiB: 15.8 GB/s`, `1 MiB: 15.5 GB/s`, `4 MiB: 11.6 GB/s`) to rank **#1 across all CRLF sizes** in the 8-library benchmark.
+
+### Encode & Streaming
+
+- Added hand-scheduled AVX2 assembly encode kernels (`src/avx2/encode_asm.rs`) with register-resident constants, grouped 4-load / 4-store scheduling to avoid Intel false 4K aliasing stalls, and `sfence`-ordered non-temporal streaming stores (`yolow64_encode_avx2_nt`).
+- Now ranks **#1 across all 9 short encode sizes (8 B – 128 B)** (`12 B: 5.60 ns`, `24 B: 5.84 ns`, `48 B: 6.96 ns`, `64 B: 7.84 ns`, `96 B: 8.61 ns`, `128 B: 11.34 ns`) and lifts bulk encode peak to **23.45 GB/s** (16 KiB) / **23.36 GB/s** (64 KiB) / **22.53 GB/s** (1 MiB).
+- Added **`Codec::decode_streaming`** for one-shot cold-buffer decoding with non-temporal stores from 4 KiB upward.
+
+### Parallel, Safety & Verification
+
+- **Fixed a parallel decode chunk-boundary padding bug** in `src/parallel.rs`: interior chunks now force `padding: false` and verify exact output lengths so invalid interior `=` padding at worker boundaries is strictly rejected with `Error::InvalidPadding`.
+- Improved parallel scheduling: calling thread now processes chunk 0 (avoiding one thread spawn), 64-byte cache-line chunk alignment, and symmetric 4-worker LLC-aware decode scaling (**37.2–39.6 GB/s** decode and **38.6–40.7 GB/s** encode at 4 MiB).
+- Added Linux MMU hardware guard-page test (`guard_page_no_oob_reads_or_writes`), malformed MIME-76/PEM-64 edge tests, extreme whitespace streaming tests, and verified `clippy -D warnings` across Linux x86-64, Windows x86-64, and `aarch64-apple-darwin`.
+
 ## 0.3.0 — 2026-11-12
 
 Architecture decoupling, new short/tail SIMD decode kernels, and documentation overhaul.

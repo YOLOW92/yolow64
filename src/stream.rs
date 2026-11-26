@@ -1,5 +1,7 @@
 //! Incremental streaming Base64 decoder.
 
+use std::mem::MaybeUninit;
+
 #[cfg(target_arch = "x86_64")]
 use crate::avx2;
 #[cfg(target_arch = "x86_64")]
@@ -146,13 +148,123 @@ impl Decoder {
                 self.feed_bytes(&rest[bulk..], base + bulk, output)?;
             }
             Some(_) => {
-                // Whitespace changes the character grid; preserving exact
-                // streaming offsets needs the byte-wise path for this chunk.
-                self.feed_bytes(rest, base, output)?;
+                if rest.len() >= 32 {
+                    self.feed_whitespace(rest, base, output)?;
+                } else {
+                    self.feed_bytes(rest, base, output)?;
+                }
             }
         }
 
         self.offset = end;
+        Ok(())
+    }
+
+    /// SIMD-filtered bulk path for whitespace-bearing streaming chunks.
+    /// Keeps the 4 KiB staging buffer off the strict `feed` stack frame, and
+    /// replays only the failing sub-chunk through `feed_bytes` on error or
+    /// padding so cross-chunk offsets and padding rules remain exact.
+    #[inline(never)]
+    fn feed_whitespace(
+        &mut self,
+        rest: &[u8],
+        base: usize,
+        output: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        #[repr(align(64))]
+        struct Staging {
+            bytes: [MaybeUninit<u8>; 4096],
+        }
+        let mut staging = Staging {
+            bytes: [MaybeUninit::<u8>::uninit(); 4096],
+        };
+        let buf = &mut staging.bytes;
+        let strict = Codec {
+            ignore_whitespace: false,
+            ..self.codec
+        };
+        output.reserve(rest.len() / 4 * 3 + 3);
+
+        let mut pos = 0usize;
+        while pos < rest.len() {
+            let saved_group = self.group;
+            let saved_used = self.used;
+            for (i, &b) in saved_group[..saved_used].iter().enumerate() {
+                buf[i].write(b);
+            }
+            let remaining = &rest[pos..];
+            let scalar_filter = |dst: &mut [MaybeUninit<u8>]| {
+                let count = remaining.len().min(dst.len());
+                let mut added = 0usize;
+                for &byte in &remaining[..count] {
+                    if !self.codec.whitespace(byte) {
+                        dst[added].write(byte);
+                        added += 1;
+                    }
+                }
+                (count, added)
+            };
+            #[cfg(target_arch = "x86_64")]
+            let (consumed, added) = if remaining.len() >= 64 && avx2_available() {
+                // SAFETY: runtime detection guarantees AVX2; `buf[saved_used..]`
+                // has at least 4093 bytes of space.
+                unsafe { avx2::filter_whitespace(remaining, &mut buf[saved_used..]) }
+            } else {
+                scalar_filter(&mut buf[saved_used..])
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let (consumed, added) = scalar_filter(&mut buf[saved_used..]);
+            let total = saved_used + added;
+            // SAFETY: `buf[..saved_used]` was initialized from `saved_group`,
+            // and `buf[saved_used..total]` was initialized by the filter.
+            let filled = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), total) };
+
+            let has_eq = {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if avx2_available() {
+                        // SAFETY: runtime detection guarantees AVX2.
+                        unsafe { avx2::first_special(filled, false) }.is_some()
+                    } else {
+                        scalar_first_special(filled, false).is_some()
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    scalar_first_special(filled, false).is_some()
+                }
+            };
+            if has_eq {
+                return self.feed_bytes(&rest[pos..], base + pos, output);
+            }
+
+            let bulk = total / 4 * 4;
+            let old = output.len();
+            if bulk != 0 {
+                let need = bulk / 4 * 3;
+                output.reserve(need);
+                match strict.decode_uninit(&filled[..bulk], output.spare_capacity_mut()) {
+                    Ok(n) => {
+                        // SAFETY: `decode_uninit` initialized `n` bytes.
+                        unsafe { output.set_len(old + n) };
+                    }
+                    Err(_) => {
+                        output.truncate(old);
+                        return self.feed_bytes(&rest[pos..pos + consumed], base + pos, output);
+                    }
+                }
+            }
+            let rem = total - bulk;
+            for &b in &filled[bulk..] {
+                if self.codec.value(b, 0).is_err() {
+                    output.truncate(old);
+                    return self.feed_bytes(&rest[pos..pos + consumed], base + pos, output);
+                }
+            }
+            self.group[..rem].copy_from_slice(&filled[bulk..]);
+            self.used = rem;
+            pos += consumed;
+        }
         Ok(())
     }
 

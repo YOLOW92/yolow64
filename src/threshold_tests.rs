@@ -1,6 +1,9 @@
 //! Ignored exploratory crossover test; run under the shared benchmark lock.
+#[cfg(target_arch = "x86_64")]
 use crate::{Alphabet, STANDARD};
-use std::{hint::black_box, time::Instant};
+use std::hint::black_box;
+#[cfg(target_arch = "x86_64")]
+use std::time::Instant;
 
 #[test]
 #[ignore = "timing, run separately under the benchmark lock"]
@@ -1552,7 +1555,8 @@ fn encode_public_split_lab() {
         for (round, sample) in samples.iter_mut().enumerate() {
             for step in 0..2 {
                 let which = (step + round) % 2;
-                crate::avx2::lab::ENCODE_VARIANT.store(if which == 0 { 1 } else { 5 }, Ordering::Relaxed);
+                crate::avx2::lab::ENCODE_VARIANT
+                    .store(if which == 0 { 1 } else { 5 }, Ordering::Relaxed);
                 let start = std::time::Instant::now();
                 for _ in 0..iters {
                     black_box(
@@ -1953,7 +1957,8 @@ fn encode_nt_lab() {
                 let idx = (step + round) % variants.len();
                 let (variant, _, prefetch_distance, prefetch_nta) = variants[idx];
                 crate::avx2::lab::ENCODE_VARIANT.store(variant, Ordering::Relaxed);
-                crate::avx2::lab::ENCODE_PREFETCH_DISTANCE.store(prefetch_distance, Ordering::Relaxed);
+                crate::avx2::lab::ENCODE_PREFETCH_DISTANCE
+                    .store(prefetch_distance, Ordering::Relaxed);
                 crate::avx2::lab::ENCODE_PREFETCH_NTA.store(prefetch_nta, Ordering::Relaxed);
                 let start_t = std::time::Instant::now();
                 // SAFETY: `_rdtsc` is available on x86_64.

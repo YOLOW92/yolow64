@@ -27,6 +27,7 @@ every path.
 | `Codec::encode(input, output)` | Encoded bytes written, or an error; cache-friendly default |
 | `Codec::encode_streaming(input, output)` | One-shot encode with non-temporal stores from 4 KiB when the output is 16-byte aligned |
 | `Codec::decode(input, output)` | Decoded bytes written, or an error; exact-length short paths are selected automatically |
+| `Codec::decode_streaming(input, output)` | One-shot decode with non-temporal stores from 4 KiB when the output is 16-byte aligned |
 | `Codec::validate(input)` | Exact decoded length, or an error |
 | `Codec::encode_to_string(input)` | New encoded `String` |
 | `Codec::encode_to_writer(input, writer)` | Encode through a fixed 64 KiB output buffer to any `std::io::Write` |
@@ -42,7 +43,7 @@ Input and output slices must be separate. On error, a caller-provided decode out
 
 ## Streaming
 
-`Codec::encode_streaming` is the one-shot slice encode entry point. It writes the output with non-temporal stores from 4 KiB upward when the output pointer is 16-byte aligned, avoiding the read-for-ownership that `Codec::encode` pays when the output is not reused. Use `encode_streaming` for sockets, files and compressors; use `encode` when the same output buffer is reused or immediately reread from cache. At 16 MiB both paths already use streaming stores.
+`Codec::encode_streaming` and `Codec::decode_streaming` are the one-shot slice streaming entry points. They write the output with non-temporal stores from 4 KiB upward when the output pointer is 16-byte aligned, avoiding the read-for-ownership that cached `encode`/`decode` pay when the output is not reused. Use the `*_streaming` methods for sockets, files, and compressors; use `encode`/`decode` when the same output buffer is reused or immediately reread from cache. At 16 MiB `encode` already switches to streaming stores automatically.
 
 ![Encode write policy](figures/encode-streaming.svg)
 
@@ -59,6 +60,6 @@ The optional `parallel` feature adds:
 - `Codec::encode_parallel_with_threads(input, output, threads)`
 - `Codec::decode_parallel_with_threads(input, output, threads)`
 
-The automatic methods keep short inputs on the single-threaded path. Encode estimates the input+output working set against the detected last-level cache and uses up to four workers while that working set fits; above the cache limit the single-thread streaming-store path is faster, so encode remains single-threaded there. Decode still uses a conservative two-worker cap and a 7/8-cache margin until its own crossover round. Decode with `ignore_whitespace` currently falls back to the single-threaded path because whitespace changes the character grid. The `_with_threads` variants force a worker cap for experiments (the value is clamped to available CPUs). The default APIs never spawn threads.
+The automatic methods keep short inputs on the single-threaded path. Both `encode_parallel` and `decode_parallel` estimate the input+output working set against the detected last-level cache and use up to four cache-line-aligned workers while that working set fits (executing chunk 0 on the calling thread); above the cache limit they fall back to the single-thread streaming-store path when that is faster. Decode with `ignore_whitespace` currently falls back to the single-threaded path because whitespace changes the character grid. Interior parallel decode chunks reject `=` padding so invalid padding cannot hide at chunk boundaries. The `_with_threads` variants force a worker cap for experiments (the value is clamped to available CPUs). The default APIs never spawn threads.
 
 Run `cargo run --example basic` for a compilable example.

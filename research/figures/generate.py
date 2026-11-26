@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the public v0.3.0 performance charts and architecture diagrams.
+"""Generate the public v0.3.1 performance charts and architecture diagrams.
 
 The SVGs are checked into docs/figures/ so they render cleanly on GitHub and crates.io.
 Run from anywhere:
@@ -234,12 +234,12 @@ def hero_benchmark_chart() -> None:
     width, height = 1060, 520
     body = header_band(
         width,
-        "yolow64 v0.3.0 — Performance Overview",
+        "yolow64 v0.3.1 — Performance Overview",
         "Intel Core i7-10700 (AVX2 + BMI2) · Rust 1.99 fat LTO · 100% Block Validation",
         [
-            ("#1 Short Decode (9/9)", "#0f766e", "#ccfbf1"),
+            ("#1 Short Enc/Dec (18/18)", "#0f766e", "#ccfbf1"),
             ("#1 Full-Check Decode (6/6)", "#1d4ed8", "#dbeafe"),
-            ("22.5 GB/s Encode", "#b45309", "#fef3c7"),
+            ("23.45 GB/s Encode", "#b45309", "#fef3c7"),
         ],
     )
 
@@ -256,13 +256,13 @@ def hero_benchmark_chart() -> None:
     body += text(lx + lw - 66, ly + 26, "Encode", 11, INK_SOFT, weight=600)
 
     libs_1m = [
-        ("yolow64 v0.3", 20.40, 22.27, True),
-        ("Turbo-Base64 (full)", 16.68, 21.04, False),
-        ("encodify", 16.69, 19.41, False),
-        ("base64-turbo", 16.50, 19.43, False),
-        ("simdutf", 13.34, 17.10, False),
-        ("base64 (SIMD)", 11.67, 9.51, False),
-        ("base64-simd", 7.82, 10.38, False),
+        ("yolow64 v0.3.1", 21.49, 22.53, True),
+        ("Turbo-Base64 (full)", 16.68, 20.09, False),
+        ("encodify", 15.71, 18.57, False),
+        ("base64-turbo", 15.64, 18.09, False),
+        ("simdutf", 12.97, 16.53, False),
+        ("base64 (SIMD)", 11.09, 9.23, False),
+        ("base64-simd", 7.63, 10.20, False),
         ("base64 (scalar)", 2.07, 2.51, False),
     ]
 
@@ -333,7 +333,7 @@ def hero_benchmark_chart() -> None:
     rx, ry, rw, rh = 536, 104, 508, 376
     body += rect(rx, ry, rw, rh, CARD_BG, rx=10, stroke=BORDER)
     body += text(rx + 20, ry + 28, "Short Decode Latency (8 B – 128 B)", 15, INK, weight=700)
-    body += text(rx + 20, ry + 46, "ns/call, lower is better · yolow64 v0.3 wins all 9 sizes", 11, MUTED)
+    body += text(rx + 20, ry + 46, "ns/call, lower is better · yolow64 v0.3.1 wins all 9 sizes", 11, MUTED)
 
     short_sizes = [8, 12, 16, 24, 32, 48, 64, 96, 128]
     short_rows = read_csv("8way_short_all.csv")
@@ -382,7 +382,7 @@ def hero_benchmark_chart() -> None:
                 body += text(x, y + 15, f"{v:.1f}", 10, TEAL_DARK, anchor="middle", weight=700, family=MONO)
 
     leg_items = [
-        ("yolow64 v0.3 (#1)", "#0f766e"),
+        ("yolow64 v0.3.1 (#1)", "#0f766e"),
         ("Turbo-Base64", "#2563eb"),
         ("base64-simd", "#6366f1"),
         ("base64-turbo", "#f59e0b"),
@@ -398,11 +398,11 @@ def hero_benchmark_chart() -> None:
     body += text(
         24,
         height - 16,
-        "Source: benchmarks/results/8way_decode_all.csv, 8way_short_all.csv, 8way_encode_final.csv (6-process medians).",
+        "Source: benchmarks/results/8way_decode_all.csv, 8way_short_all.csv, 8way_encode_final.csv (2026-11-26).",
         11,
         MUTED,
     )
-    (OUT / "hero-benchmark.svg").write_text(svg_wrap(width, height, body, "yolow64 v0.3.0 hero benchmark"))
+    (OUT / "hero-benchmark.svg").write_text(svg_wrap(width, height, body, "yolow64 v0.3.1 hero benchmark"))
 
 
 def short_all_chart() -> None:
@@ -416,11 +416,11 @@ def short_all_chart() -> None:
     body = header_band(
         width,
         "Short Decode Latency — 8 B to 128 B",
-        "ns/call (lower is better) · Six-process medians · yolow64 v0.3 ranks #1 in 9 out of 9 sizes",
+        "ns/call (lower is better) · Six-process medians · yolow64 v0.3.1 ranks #1 in 9 out of 9 sizes",
         [
-            ("8B: 5.47 ns (2.6×)", "#0f766e", "#ccfbf1"),
-            ("32B: 6.89 ns (2.8×)", "#1d4ed8", "#dbeafe"),
-            ("64B: 10.96 ns (2.1×)", "#b45309", "#fef3c7"),
+            ("8B: 4.82 ns (#1)", "#0f766e", "#ccfbf1"),
+            ("32B: 5.91 ns (#1)", "#1d4ed8", "#dbeafe"),
+            ("128B: 10.34 ns (#1)", "#b45309", "#fef3c7"),
         ],
     )
 
@@ -429,7 +429,7 @@ def short_all_chart() -> None:
     body += text(
         sx + 20,
         sy + 26,
-        "v0.3.0 Padded Short Kernel Spotlight — Latency vs Fastest Competitor (ns/call)",
+        "v0.3.1 Padded Short Kernel Spotlight — Latency vs Fastest Competitor (ns/call)",
         14,
         INK,
         weight=700,
@@ -437,7 +437,7 @@ def short_all_chart() -> None:
     body += text(
         sx + 20,
         sy + 44,
-        "Dedicated decode12 (XMM), decode24 (YMM), decode44 (YMM+XMM), decode88 (2×YMM+XMM+pext6), and decode_hash4_tail44 (128B)",
+        "Dedicated decode12 (XMM), decode24 (YMM), decode44 (YMM+XMM), decode88 (2×YMM+XMM+pext6), and straight-line decode172 (128B)",
         11,
         MUTED,
     )
@@ -447,7 +447,7 @@ def short_all_chart() -> None:
         (16, "16 B (24c)", "decode24", "Turbo-Base64", data["turbo-base64"][16]),
         (32, "32 B (44c)", "decode44", "base64-simd", data["base64-simd"][32]),
         (64, "64 B (88c)", "decode88", "Turbo-Base64", data["turbo-base64"][64]),
-        (128, "128 B (172c)", "tail44", "Turbo-Base64", data["turbo-base64"][128]),
+        (128, "128 B (172c)", "decode172", "base64-turbo", data["base64-turbo"][128]),
     ]
 
     card_w = (sw - 40 - 4 * 12) / 5
@@ -476,7 +476,7 @@ def short_all_chart() -> None:
     body += rect(mx, my, mw, mh, CARD_BG, rx=10, stroke=BORDER)
 
     names = {
-        "yolow64": "yolow64 v0.3",
+        "yolow64": "yolow64 v0.3.1",
         "turbo-base64": "Turbo-Base64 (default)",
         "base64-simd": "base64-simd",
         "base64-turbo": "base64-turbo",
@@ -577,22 +577,22 @@ def decode_all_chart() -> None:
     body = header_band(
         width,
         "Bulk Decode Throughput — 8 KiB to 4 MiB",
-        "GB/s (higher is better) · Six-process medians · yolow64 v0.3 leads all 6 sizes under 100% validation",
+        "GB/s (higher is better) · Six-process medians · yolow64 v0.3.1 leads all 6 sizes under 100% validation",
         [
-            ("8 KiB: 20.41 GB/s (#1)", "#0f766e", "#ccfbf1"),
-            ("64 KiB: 20.36 GB/s (#1)", "#1d4ed8", "#dbeafe"),
-            ("1 MiB: 20.40 GB/s (#1)", "#b45309", "#fef3c7"),
+            ("8 KiB: 21.69 GB/s (#1)", "#0f766e", "#ccfbf1"),
+            ("64 KiB: 21.47 GB/s (#1)", "#1d4ed8", "#dbeafe"),
+            ("1 MiB: 21.49 GB/s (#1)", "#b45309", "#fef3c7"),
         ],
     )
 
     lx, ly, lw, lh = 16, 104, 440, 396
     body += rect(lx, ly, lw, lh, CARD_BG, rx=10, stroke=BORDER)
     body += text(lx + 20, ly + 28, "Throughput Trajectory (8 KiB – 4 MiB)", 15, INK, weight=700)
-    body += text(lx + 20, ly + 46, "Sustained >20.3 GB/s across L1/L2/L3 cache sizes", 11, MUTED)
+    body += text(lx + 20, ly + 46, "Sustained >21.1 GB/s across L1/L2/L3 cache sizes", 11, MUTED)
 
     px0, py0 = lx + 46, ly + 68
     pw, ph = lw - 68, 268
-    max_g = 22.0
+    max_g = 24.0
 
     for g in [0, 5, 10, 15, 20]:
         gy = py0 + ph - (g / max_g) * ph
@@ -612,7 +612,7 @@ def decode_all_chart() -> None:
         ("base64-turbo", "base64-turbo", "#ec4899", 2.0),
         ("encodify", "encodify", "#3b82f6", 2.2),
         ("turbo-base64", "Turbo (FULLCHECK)", "#1d4ed8", 2.5),
-        ("yolow64", "yolow64 v0.3", "#0f766e", 3.5),
+        ("yolow64", "yolow64 v0.3.1", "#0f766e", 3.5),
     ]
 
     for lib_key, _, col, sw in line_series:
@@ -623,7 +623,7 @@ def decode_all_chart() -> None:
             body += circle(x, y, 4.0 if lib_key == "yolow64" else 2.6, col, "#ffffff", 1.0)
 
     leg_libs = [
-        ("yolow64 v0.3", "#0f766e"),
+        ("yolow64 v0.3.1", "#0f766e"),
         ("Turbo (FULLCHECK)", "#1d4ed8"),
         ("encodify", "#3b82f6"),
         ("simdutf", "#f59e0b"),
@@ -638,7 +638,7 @@ def decode_all_chart() -> None:
     rx, ry, rw, rh = 472, 104, 572, 396
     body += rect(rx, ry, rw, rh, CARD_BG, rx=10, stroke=BORDER)
     body += text(rx + 20, ry + 28, "All 8 Libraries — Recorded Medians (GB/s)", 15, INK, weight=700)
-    body += text(rx + 20, ry + 46, "Fused decode_hash4_tail44 (8 KiB) & decode_hash4_tail88 (16 KiB–4 MiB)", 11, MUTED)
+    body += text(rx + 20, ry + 46, "4-shuffle De Morgan vpandn + vpminub 63 AVX2 assembly kernels", 11, MUTED)
 
     ordered = [
         "yolow64",
@@ -651,7 +651,7 @@ def decode_all_chart() -> None:
         "base64-scalar",
     ]
     names = {
-        "yolow64": "yolow64 v0.3",
+        "yolow64": "yolow64 v0.3.1",
         "turbo-base64": "Turbo (FULLCHECK)",
         "encodify": "encodify",
         "base64-turbo": "base64-turbo",
@@ -696,7 +696,7 @@ def decode_all_chart() -> None:
             cw = col_w - 6
             is_best = abs(val - col_maxs[sz]) < 1e-6
             body += rect(cx, y + 4, cw, row_h - 11, "#ffffff" if is_hi else PANEL_BG, rx=4, stroke=TEAL if is_best else None, sw=1.0)
-            ratio = val / 21.0
+            ratio = min(1.0, val / 22.5)
             fill = "#99f6e4" if is_best else ("#dbeafe" if lib == "turbo-base64" else "#e2e8f0")
             body += rect(cx + 1, y + 5, max(3.0, (cw - 2) * ratio), row_h - 13, fill, rx=3)
             body += text(
@@ -741,8 +741,8 @@ def encode_all_chart() -> None:
         "22-Library Encode Leaderboard (1 MiB & 64 KiB)",
         "GB/s (higher is better) · Standard-alphabet campaign across Rust crates and C/C++ bindings",
         [
-            ("#1 Rust Crate at 1 MiB (21.75 GB/s)", "#0f766e", "#ccfbf1"),
-            ("22.5 GB/s post-tuning", "#1d4ed8", "#dbeafe"),
+            ("#1 Rust Crate at 1 MiB (22.53 GB/s)", "#0f766e", "#ccfbf1"),
+            ("23.45 GB/s v0.3.1 peak", "#1d4ed8", "#dbeafe"),
         ],
     )
 
@@ -809,7 +809,7 @@ def encode_all_chart() -> None:
     body += text(
         24,
         height - 14,
-        "Note: URL-only base64-url (2.52 GB/s at 1 MiB) is in encode_all_combined.csv. Post-campaign 8/16/32B & NT tuning raised yolow64 to 22.5 GB/s.",
+        "Note: URL-only base64-url (2.52 GB/s at 1 MiB) is in encode_all_combined.csv. v0.3.1 AVX2 ASM encode raised yolow64 to 23.45 GB/s peak (22.53 GB/s at 1 MiB).",
         11,
         MUTED,
     )
@@ -820,8 +820,8 @@ def decode_pipeline() -> None:
     width, height = 1060, 560
     body = header_band(
         width,
-        "v0.3.0 Decode Pipeline & Exact-Length SIMD Kernels",
-        "Unified clean-room AVX2 hash network · Speculative validation · Dedicated short & fused tail kernels",
+        "v0.3.1 Decode Pipeline & Exact-Length SIMD Kernels",
+        "4-shuffle De Morgan vpandn + vpminub 63 AVX2 assembly · Port-5-free vpaddusb check · Dedicated short kernels",
         [
             ("YMM 256-bit", "#0f766e", "#ccfbf1"),
             ("XMM 128-bit", "#1d4ed8", "#dbeafe"),
@@ -829,18 +829,18 @@ def decode_pipeline() -> None:
         ],
     )
 
-    # Section 1: Bulk 4-Block Assembly Hash Loop + Fused Tail Kernels
+    # Section 1: Bulk 4-Block Assembly Loop + Fused Tail Kernels
     s1_y = 104
     body += rect(16, s1_y, width - 32, 168, CARD_BG, rx=10, stroke=BORDER)
     body += badge(32, s1_y + 14, "TIER 1 · BULK & LARGE PAYLOADS (≥ 128 chars)", TEAL_LIGHT, TEAL_DARK, w=320, h=22)
-    body += text(364, s1_y + 29, "Zero constant-memory loads inside hot loop; all 7 LUT/pack vectors stay in YMM registers", 12, MUTED)
+    body += text(364, s1_y + 29, "4 vpshufb & 12 vector ALU uops per 32 B block (4.0 cyc/block floor); zero memory loads in hot loop", 12, MUTED)
 
     stages = [
         ("1. 4×32B Load", "128 Base64 chars", "4× vmovdqu (YMM)", "Prefetch +1024B"),
-        ("2. Hash Translate", "vpsrld + vpavgb", "delta_asso / values", "vpaddb 6-bit indices"),
-        ("3. Speculative Check", "check_asso / values", "vpaddsb < 0 → vpor", "Single ymm10 accum"),
-        ("4. Pack 96 Bytes", "vpmaddubsw → wd", "vpshufb 12B lanes", "8× 16B stores/iter"),
-        ("5. Fused Tail", "tail44 (8K, 128B)", "tail88 (16K–4M)", "Single loop exit check"),
+        ("2. De Morgan Check", "V=vpshufb(low,c)", "bad = vpandn(V,H)", "vpaddusb (p01 only)"),
+        ("3. Clamp Translate", "vpshufb(roll,hi)", "vpaddb + vpminub 63", "Maps '/' 66→63 (p01)"),
+        ("4. Pack 96 Bytes", "vpmaddubsw → wd", "vpshufb 12B lanes", "8× 16B / NT stores"),
+        ("5. Fused Tail", "tail44 / tail88", "Single loop exit", "21.1–21.7 GB/s"),
     ]
     box_w = 182
     for i, (t1, l1, l2, l3) in enumerate(stages):
@@ -855,17 +855,17 @@ def decode_pipeline() -> None:
         if i < 4:
             body += arrow(bx + box_w + 2, by + 52, bx + 200, by + 52, TEAL_DARK, 2.0, "arrow-teal")
 
-    # Section 2: v0.3.0 Dedicated Padded Short Kernels
+    # Section 2: v0.3.1 Dedicated Padded Short Kernels
     s2_y = 286
     body += rect(16, s2_y, width - 32, 152, CARD_BG, rx=10, stroke=BORDER)
-    body += badge(32, s2_y + 14, "TIER 2 · v0.3.0 DEDICATED PADDED SHORT KERNELS", BLUE_LIGHT, BLUE_DARK, w=340, h=22)
-    body += text(384, s2_y + 29, "Eliminates multi-step helper calls and scalar tail bottlenecks for 8 B, 16 B, 32 B, and 64 B", 12, MUTED)
+    body += badge(32, s2_y + 14, "TIER 2 · v0.3.1 DEDICATED PADDED SHORT KERNELS", BLUE_LIGHT, BLUE_DARK, w=340, h=22)
+    body += text(384, s2_y + 29, "Single-pass kernels in src/avx2/decode_short.rs — #1 in all 9 short sizes (8 B – 128 B)", 12, MUTED)
 
     short_kernels = [
-        ("decode12 · 8 B", "XMM 128b", "12 chars: u64+u16+u8+'A'", "1× XMM hash/validate/pack", "_mm_extract_epi8::<8> → 5.47 ns"),
-        ("decode24 · 16 B", "YMM 256b", "24 chars: 0..16 & 8..24 ('AA')", "Single 256-bit AVX2 pass", "_mm_extract_epi8::<4> → 5.69 ns"),
-        ("decode44 · 32 B", "YMM + XMM", "44 chars: YMM 0..32 + XMM 28..44", "Shared LUT regs + 1× vptest", "Contiguous 24B + 8B → 6.89 ns"),
-        ("decode88 · 64 B", "2×YMM+PEXT", "88 chars: 2×YMM + XMM 64..80", "BMI2 pext6_be on 80..86", "Single fused fn → 10.96 ns"),
+        ("decode12 · 8 B", "XMM 128b", "12 chars: u64+u16+u8+'A'", "1× XMM validate/pack", "_mm_extract_epi8::<8> → 4.82 ns"),
+        ("decode24 · 16 B", "YMM 256b", "24 chars: 0..16 & 8..24 ('AA')", "Single 256-bit AVX2 pass", "_mm_extract_epi8::<4> → 5.04 ns"),
+        ("decode44 · 32 B", "YMM + XMM", "44 chars: YMM 0..32 + XMM 28..44", "Shared LUT regs + 1× vptest", "Contiguous 24B + 8B → 5.91 ns"),
+        ("decode88/172 · 64/128B", "YMM+PEXT", "88c (2×YMM) / 172c (5×YMM+XMM)", "Zero spill, 1× vzeroupper", "64B: 7.46 ns · 128B: 10.34 ns"),
     ]
     sk_w = 236
     for i, (title_k, reg_badge, line1, line2, line3) in enumerate(short_kernels):
@@ -886,7 +886,7 @@ def decode_pipeline() -> None:
     body += text(
         276,
         s3_y + 29,
-        "16c (12B: 5.04 ns) · 32c (24B: 7.87 ns) · 64c (48B: 9.69 ns) · 128c (96B: 13.02 ns)",
+        "16c (12B: 5.25 ns) · 32c (24B: 5.50 ns) · 64c (48B: 6.91 ns) · 128c (96B: 8.66 ns)",
         11,
         INK,
         weight=600,
@@ -900,8 +900,8 @@ def decode_pipeline() -> None:
         INK_SOFT,
     )
 
-    body += text(24, height - 12, "yolow64 v0.3.0 · Clean-room SIMD architecture (src/avx2/decode.rs)", 11, MUTED)
-    (OUT / "decode-pipeline.svg").write_text(svg_wrap(width, height, body, "yolow64 v0.3.0 decode pipeline diagram"))
+    body += text(24, height - 12, "yolow64 v0.3.1 · Clean-room SIMD architecture (src/avx2/decode_asm.rs & decode_short.rs)", 11, MUTED)
+    (OUT / "decode-pipeline.svg").write_text(svg_wrap(width, height, body, "yolow64 v0.3.1 decode pipeline diagram"))
 
 
 def cpu_dispatch() -> None:
@@ -980,11 +980,11 @@ def encode_streaming() -> None:
     width, height = 1060, 460
     body = header_band(
         width,
-        "Cache-Aware Encode & Non-Temporal Streaming",
+        "Cache-Aware Encode/Decode & Non-Temporal Streaming",
         "Cached stores for hot reused buffers · Non-temporal stores to avoid Read-For-Ownership (RFO) above LLC threshold",
         [
             ("3/7 LLC Auto-Switch", "#0f766e", "#ccfbf1"),
-            ("1.39–1.68× Cold Speedup", "#1d4ed8", "#dbeafe"),
+            ("1.45–1.62× Cold Speedup", "#1d4ed8", "#dbeafe"),
             ("258 vs 599 MiB RSS", "#b45309", "#fef3c7"),
         ],
     )
@@ -992,8 +992,8 @@ def encode_streaming() -> None:
     body += rect(16, 104, width - 32, 316, CARD_BG, rx=10, stroke=BORDER)
 
     apis = [
-        ("Codec::encode", "Default slice / Vec API", "Hot or reused buffers", TEAL),
-        ("Codec::encode_streaming", "One-shot cold output API", "Socket / file / arena buffers", BLUE),
+        ("Codec::encode / decode", "Default slice / Vec API", "Hot or reused buffers", TEAL),
+        ("encode/decode_streaming", "One-shot cold output API", "Socket / file / arena buffers", BLUE),
         ("Codec::encode_to_writer", "Bounded-memory I/O API", "Fixed 64 KiB chunk buffer", AMBER),
     ]
     for i, (fn_name, desc1, desc2, col) in enumerate(apis):
@@ -1008,9 +1008,9 @@ def encode_streaming() -> None:
     body += text(494, 143, "LLC Working-Set Policy (src/cpu.rs)", 13, TEAL_DARK, anchor="middle", weight=700)
     body += text(494, 172, "working_set = input_len + encoded_len", 11, INK, anchor="middle", family=MONO)
     body += text(494, 196, "• encode: NT stores when working_set > 3/7 LLC", 11, INK_SOFT, anchor="middle")
-    body += text(494, 218, "• encode_streaming: NT stores from 4 KiB+", 11, INK_SOFT, anchor="middle")
-    body += text(494, 240, "• 3-cache-line prefetch per 192 B AVX2 iter", 11, INK_SOFT, anchor="middle")
-    body += text(494, 262, "• Short 8/16/32B: single 24B load + pad overwrite", 11, TEAL_DARK, anchor="middle", weight=600)
+    body += text(494, 218, "• *_streaming: NT stores from 4 KiB+", 11, INK_SOFT, anchor="middle")
+    body += text(494, 240, "• Anti-4K-aliasing 4-load/4-store ASM loop", 11, INK_SOFT, anchor="middle")
+    body += text(494, 262, "• Short 8–128B: #1 across all 18 enc/dec cells", 11, TEAL_DARK, anchor="middle", weight=600)
 
     body += arrow(284, 163, 334, 163, TEAL_DARK, 2.0, "arrow-teal")
     body += arrow(284, 257, 334, 220, BLUE_DARK, 2.0, "arrow-blue")
@@ -1018,26 +1018,26 @@ def encode_streaming() -> None:
     body += rect(336, 312, 316, 90, "#ffffff", rx=8, stroke=AMBER, sw=1.5)
     body += text(494, 336, "Memory & Parallel Crossover", 13, AMBER_DARK, anchor="middle", weight=700)
     body += text(494, 358, "• encode_to_writer: 256 MiB input uses 258 MiB RSS", 11, INK_SOFT, anchor="middle")
-    body += text(494, 378, "• encode_parallel: 4 workers in 4–6.5 MiB window;", 11, INK_SOFT, anchor="middle")
+    body += text(494, 378, "• parallel: 4 workers up to 40.7 GB/s enc / 39.6 dec", 11, INK_SOFT, anchor="middle")
     body += text(494, 394, "  auto-selects 1-thread NT above LLC bandwidth limit", 11, MUTED, anchor="middle")
     body += arrow(284, 351, 334, 351, MUTED, 2.0)
 
     body += rect(704, 124, 320, 128, TEAL_BG, rx=8, stroke=TEAL, sw=1.6)
     body += text(864, 150, "Cached AVX2 Stores (_mm256_storeu)", 13, TEAL_DARK, anchor="middle", weight=700)
     body += text(864, 174, "Keeps output warm in L1/L2/L3 cache", 11, INK, anchor="middle")
-    body += text(864, 196, "22.5 GB/s at 64 KiB · 22.3 GB/s at 1 MiB", 12, TEAL_DARK, anchor="middle", weight=700, family=MONO)
+    body += text(864, 196, "23.4 GB/s at 64 KiB · 22.5 GB/s at 1 MiB", 12, TEAL_DARK, anchor="middle", weight=700, family=MONO)
     body += text(864, 218, "Optimal when caller immediately reads output", 11, MUTED, anchor="middle")
 
     body += rect(704, 274, 320, 128, BLUE_BG, rx=8, stroke=BLUE, sw=1.6)
-    body += text(864, 300, "Non-Temporal Stores (_mm_stream_si128)", 13, BLUE_DARK, anchor="middle", weight=700)
+    body += text(864, 300, "Non-Temporal Stores (vmovntdq + sfence)", 13, BLUE_DARK, anchor="middle", weight=700)
     body += text(864, 324, "Bypasses cache · Eliminates output RFO traffic", 11, INK, anchor="middle")
-    body += text(864, 346, "16 MiB: 7.36 → 13.0 GB/s (1.77× speedup)", 12, BLUE_DARK, anchor="middle", weight=700, family=MONO)
-    body += text(864, 368, "Cold 4K–4M: 1.39–1.68× faster than cached encode", 11, MUTED, anchor="middle")
+    body += text(864, 346, "Cold 4K–4M: 1.45–1.62× faster than cached encode", 12, BLUE_DARK, anchor="middle", weight=700, family=MONO)
+    body += text(864, 368, "4 MiB warm-stream: 18.9 GB/s · 16 MiB: 11.2 GB/s", 11, MUTED, anchor="middle")
 
     body += arrow(652, 172, 702, 172, TEAL_DARK, 2.0, "arrow-teal")
     body += arrow(652, 232, 702, 320, BLUE_DARK, 2.0, "arrow-blue")
 
-    body += text(24, height - 14, "yolow64 v0.3.0 · Adaptive LLC detection via CPUID leaf 4 (x86_64) & sysfs fallback", 11, MUTED)
+    body += text(24, height - 14, "yolow64 v0.3.1 · Adaptive LLC detection via CPUID leaf 4 (x86_64) & sysfs fallback", 11, MUTED)
     (OUT / "encode-streaming.svg").write_text(svg_wrap(width, height, body, "Encode write policy and streaming diagram"))
 
 

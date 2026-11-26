@@ -20,9 +20,10 @@ const TARGET_CHUNK: usize = 1024 * 1024;
 /// so the policy falls back to one worker.
 const MAX_ENCODE_WORKERS: usize = 4;
 
-/// Decode is measured separately and still uses the conservative two-worker
-/// policy until its own crossover round.
-const MAX_DECODE_WORKERS: usize = 2;
+/// Decode uses the same four-worker cache-resident policy as encode: strict
+/// decode has the exact same `7/3 * decoded_len` working set (`4/3` input +
+/// `1` output), and above LLC the single-thread NT path avoids cache thrashing.
+const MAX_DECODE_WORKERS: usize = 4;
 
 /// Working-set limit for the auto policy. Parallel workers help while the
 /// input and output stay cache-resident; beyond that the codec is memory-bound
@@ -77,19 +78,11 @@ fn linux_llc_bytes() -> Option<usize> {
     None
 }
 
-/// Decode keeps a safety margin: its working set estimate is less exact
-/// because padding and whitespace can change the chunking.
-fn cache_limit() -> usize {
-    detected_llc()
-        .map(|bytes| bytes.saturating_mul(7) / 8)
-        .unwrap_or(DEFAULT_CACHE_LIMIT)
-}
-
-/// Encode can use the full LLC: the parallel chunks are split at group
-/// boundaries and the last chunk owns the padding, so the working set is
-/// exactly `input + 4/3 input`. Above this limit the single-thread
-/// streaming-store path is faster than cache-thrashing workers.
-fn encode_cache_limit() -> usize {
+/// Working-set limit for parallel encode/decode. Strict chunks are split at
+/// group boundaries and the last chunk owns padding, so the working set is
+/// exactly `7/3 * raw_len`. Above LLC the single-thread NT path is faster than
+/// cache-thrashing workers.
+fn llc_cache_limit() -> usize {
     detected_llc().unwrap_or(DEFAULT_CACHE_LIMIT)
 }
 
@@ -159,7 +152,7 @@ impl Codec {
             output,
             MAX_ENCODE_WORKERS,
             MIN_PARALLEL_ENCODE,
-            encode_cache_limit(),
+            llc_cache_limit(),
         )
     }
 
@@ -186,13 +179,12 @@ impl Codec {
             return self.encode(input, output);
         }
 
-        // Every chunk except the last contains whole 3-byte groups, so its
-        // output has no padding. The last chunk also receives the remainder.
-        // Round the common chunk down to a multiple of four groups: four
-        // groups produce 16 output bytes, so every worker after the first
-        // starts on a 16-byte boundary and the streaming-store path stays
-        // eligible even when the input itself is not 16-byte aligned.
-        let base = (groups / workers) & !3;
+        // Round each common chunk down to 16 groups (48 input -> 64 output
+        // bytes = one cache line) when large enough, eliminating false sharing
+        // at worker boundaries; fall back to 4 groups (16 output bytes) for
+        // tiny forced-parallel inputs.
+        let per = groups / workers;
+        let base = if per >= 16 { per & !15 } else { per & !3 };
         if base == 0 {
             return self.encode(input, output);
         }
@@ -225,13 +217,18 @@ impl Codec {
         }
         out_chunks.push(rest);
 
+        // Execute chunk 0 on the calling thread and only spawn `workers - 1`
+        // OS threads, cutting thread-spawn/join overhead by 25–50%.
         let mut results = Vec::with_capacity(workers);
         std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for (&(in_start, in_end, _, _), out_chunk) in ranges.iter().zip(out_chunks) {
+            let mut pairs = ranges.iter().zip(out_chunks);
+            let (&(in0, end0, _, _), out0) = pairs.next().unwrap();
+            let mut handles = Vec::with_capacity(workers - 1);
+            for (&(in_start, in_end, _, _), out_chunk) in pairs {
                 let input = &input[in_start..in_end];
                 handles.push(scope.spawn(move || self.encode(input, out_chunk)));
             }
+            results.push(self.encode(&input[in0..end0], out0));
             for handle in handles {
                 match handle.join() {
                     Ok(result) => results.push(result),
@@ -274,7 +271,7 @@ impl Codec {
             output,
             MAX_DECODE_WORKERS,
             MIN_PARALLEL_DECODE,
-            cache_limit() / 2,
+            llc_cache_limit(),
         )
     }
 
@@ -323,18 +320,37 @@ impl Codec {
             return self.decode(input, output);
         }
 
-        let base = quads / workers;
-        let extra = quads % workers;
+        // Align common chunks to 64 quartets (256 input -> 192 output bytes =
+        // 3 cache lines) when large enough so every worker runs pure 4-block
+        // assembly with zero false sharing at chunk boundaries.
+        let per = quads / workers;
         let mut ranges = Vec::with_capacity(workers);
         let mut in_at = 0usize;
         let mut out_at = 0usize;
-        for i in 0..workers {
-            let chunk_quads = base + usize::from(i < extra);
-            let in_len = chunk_quads * 4;
-            let out_len = chunk_quads * 3;
-            ranges.push((in_at, in_at + in_len, out_at, out_at + out_len));
-            in_at += in_len;
-            out_at += out_len;
+        if per >= 64 {
+            let base = per & !63;
+            for i in 0..workers {
+                let chunk_quads = if i + 1 == workers {
+                    quads - base * (workers - 1)
+                } else {
+                    base
+                };
+                let in_len = chunk_quads * 4;
+                let out_len = chunk_quads * 3;
+                ranges.push((in_at, in_at + in_len, out_at, out_at + out_len));
+                in_at += in_len;
+                out_at += out_len;
+            }
+        } else {
+            let extra = quads % workers;
+            for i in 0..workers {
+                let chunk_quads = per + usize::from(i < extra);
+                let in_len = chunk_quads * 4;
+                let out_len = chunk_quads * 3;
+                ranges.push((in_at, in_at + in_len, out_at, out_at + out_len));
+                in_at += in_len;
+                out_at += out_len;
+            }
         }
 
         let mut out_chunks = Vec::with_capacity(workers);
@@ -346,17 +362,36 @@ impl Codec {
         }
         out_chunks.push(rest);
 
+        // Interior chunks must not accept `=` padding (only the final quartet,
+        // already split into `tail_len`, may carry padding).
+        let chunk_codec = Codec {
+            padding: false,
+            ..self
+        };
+
+        // Execute chunk 0 on the calling thread and spawn `workers - 1`
+        // threads, preserving ascending-chunk error order.
         let mut results = Vec::with_capacity(workers);
         std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for (&(in_start, in_end, _, _), out_chunk) in ranges.iter().zip(out_chunks) {
+            let mut pairs = ranges.iter().zip(out_chunks);
+            let (&(in0, end0, out0_start, out0_end), out0) = pairs.next().unwrap();
+            let mut handles = Vec::with_capacity(workers - 1);
+            for (&(in_start, in_end, out_start, out_end), out_chunk) in pairs {
                 let input = &input[in_start..in_end];
-                handles.push(
-                    scope.spawn(move || {
-                        self.decode(input, out_chunk).map_err(|err| (in_start, err))
-                    }),
-                );
+                let expected = out_end - out_start;
+                handles.push(scope.spawn(move || {
+                    chunk_codec
+                        .decode(input, out_chunk)
+                        .map(|n| (n, expected))
+                        .map_err(|err| (in_start, err))
+                }));
             }
+            results.push(
+                chunk_codec
+                    .decode(&input[in0..end0], out0)
+                    .map(|n| (n, out0_end - out0_start))
+                    .map_err(|err| (in0, err)),
+            );
             for handle in handles {
                 match handle.join() {
                     Ok(result) => results.push(result),
@@ -367,7 +402,12 @@ impl Codec {
 
         for result in results {
             match result {
-                Ok(_) => {}
+                Ok((n, expected)) => {
+                    debug_assert_eq!(n, expected);
+                    if n != expected {
+                        return Err(Error::InvalidPadding);
+                    }
+                }
                 Err((base, Error::InvalidByte { byte, offset })) => {
                     return Err(Error::InvalidByte {
                         byte,
@@ -437,5 +477,32 @@ mod tests {
         assert_eq!(workers(16 << 20, 8), 1);
         // A two-core machine still gets two workers in the cache-resident band.
         assert_eq!(workers(4 << 20, 2), 2);
+    }
+
+    #[test]
+    fn decode_worker_policy_follows_the_cache_crossover() {
+        let codec = crate::STANDARD;
+        let llc = 16 * 1024 * 1024usize;
+        let workers = |enc_len: usize, available: usize| {
+            codec.parallel_workers_for(
+                enc_len,
+                enc_len / 4 * 3,
+                MIN_PARALLEL_DECODE,
+                MAX_DECODE_WORKERS,
+                llc,
+                available,
+            )
+        };
+
+        // 1.5 MiB encoded: below the 2 MiB crossover.
+        assert_eq!(workers(1536 * 1024, 8), 1);
+        // 2 MiB encoded: 2 workers.
+        assert_eq!(workers(2 << 20, 8), 2);
+        // 4 MiB encoded (7 MiB working set <= 16 MiB LLC): 4 workers.
+        assert_eq!(workers(4 << 20, 8), 4);
+        // 8 MiB encoded (14 MiB working set <= 16 MiB LLC): 4 workers.
+        assert_eq!(workers(8 << 20, 8), 4);
+        // 10 MiB encoded (17.5 MiB working set > 16 MiB LLC): 1 worker (NT).
+        assert_eq!(workers(10 << 20, 8), 1);
     }
 }

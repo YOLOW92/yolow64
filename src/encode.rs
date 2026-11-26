@@ -4,10 +4,10 @@ use std::mem::MaybeUninit;
 
 #[cfg(target_arch = "x86_64")]
 use crate::avx2;
-#[cfg(target_arch = "x86_64")]
-use crate::cpu::{avx2_available, stream_floor};
 #[cfg(target_arch = "aarch64")]
 use crate::cpu::neon_available;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::{avx2_available, stream_floor};
 #[cfg(target_arch = "aarch64")]
 use crate::neon;
 use crate::tables::{STANDARD_ALPHABET, STANDARD_PAIRS, URL_ALPHABET, URL_PAIRS};
@@ -34,7 +34,7 @@ impl Codec {
     /// rereads the buffer.
     pub fn encode(self, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
         #[cfg(target_arch = "x86_64")]
-        if matches!(input.len(), 8 | 16 | 32) && self.padding && avx2_available() {
+        if input.len() <= 128 && avx2_available() {
             #[cfg(test)]
             let short_variant =
                 avx2::lab::ENCODE_VARIANT.load(std::sync::atomic::Ordering::Relaxed);
@@ -42,23 +42,38 @@ impl Codec {
             let short_variant = 0u8;
             if short_variant != 8 {
                 let len = match input.len() {
-                    8 => 12,
-                    16 => 24,
-                    _ => 44,
+                    8 if self.padding => 12,
+                    12 => 16,
+                    16 if self.padding => 24,
+                    24 => 32,
+                    32 if self.padding => 44,
+                    48 => 64,
+                    64 if self.padding => 88,
+                    96 => 128,
+                    128 if self.padding => 172,
+                    _ => 0,
                 };
-                if output.len() < len {
-                    return Err(Error::OutputTooSmall);
-                }
-                // SAFETY: AVX2 was detected above and padded 8/16-byte input
-                // has exactly 12/24 output bytes.
-                unsafe {
-                    match input.len() {
-                        8 => avx2::encode_8(input, maybe_uninit_slice(output), self.alphabet),
-                        16 => avx2::encode_16(input, maybe_uninit_slice(output), self.alphabet),
-                        _ => avx2::encode_32(input, maybe_uninit_slice(output), self.alphabet),
+                if len != 0 {
+                    if output.len() < len {
+                        return Err(Error::OutputTooSmall);
                     }
-                };
-                return Ok(len);
+                    // SAFETY: AVX2 was detected above and output length was checked.
+                    unsafe {
+                        let out = maybe_uninit_slice(output);
+                        match input.len() {
+                            8 => avx2::encode_8(input, out, self.alphabet),
+                            12 => avx2::encode_12(input, out, self.alphabet),
+                            16 => avx2::encode_16(input, out, self.alphabet),
+                            24 => avx2::encode_24(input, out, self.alphabet),
+                            32 => avx2::encode_32(input, out, self.alphabet),
+                            48 => avx2::encode_48(input, out, self.alphabet),
+                            64 => avx2::encode_64(input, out, self.alphabet),
+                            96 => avx2::encode_96(input, out, self.alphabet),
+                            _ => avx2::encode_128(input, out, self.alphabet),
+                        }
+                    };
+                    return Ok(len);
+                }
             }
         }
         self.encode_uninit(input, maybe_uninit_slice(output))
@@ -143,6 +158,8 @@ impl Codec {
         output: &mut [MaybeUninit<u8>],
         streaming: bool,
     ) -> Result<usize, Error> {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = streaming;
         let len = self.encoded_len(input.len()).ok_or(Error::InvalidLength)?;
         if output.len() < len {
             return Err(Error::OutputTooSmall);
@@ -202,22 +219,35 @@ impl Codec {
                 _ => {
                     if input.len() <= 96 {
                         unsafe { avx2::encode_load16(input, output, self.alphabet) }
-                    } else if input.len() >= 4096 {
-                        if (streaming || input.len() >= stream_floor())
-                            && (output.as_mut_ptr() as usize).is_multiple_of(16)
+                    } else if input.len() >= 4096
+                        && (streaming || input.len() >= stream_floor())
+                        && (output.as_mut_ptr() as usize).is_multiple_of(16)
+                    {
+                        // SAFETY: AVX2 is available and `output` is 16-byte aligned.
+                        #[cfg(target_os = "linux")]
                         {
-                            // SAFETY: the streaming kernel requires a 16-byte
-                            // aligned output, checked above. `streaming` asks
-                            // for a one-shot write; otherwise the threshold
-                            // keeps NT to buffers that exceed the LLC.
+                            unsafe { avx2::encode_fast_asm_nt(input, output, self.alphabet) }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
                             unsafe { avx2::encode_unroll8_split::<2>(input, output, self.alphabet) }
-                        } else {
-                            // SAFETY: AVX2 is available and the output holds the
-                            // exact encoded length checked above.
-                            unsafe { avx2::encode_unroll8_split::<0>(input, output, self.alphabet) }
                         }
                     } else {
-                        unsafe { avx2::encode(input, output, self.alphabet) }
+                        // SAFETY: AVX2 is available and `input.len() >= 24`.
+                        #[cfg(target_os = "linux")]
+                        {
+                            unsafe { avx2::encode_fast_asm(input, output, self.alphabet) }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            if input.len() >= 4096 {
+                                unsafe {
+                                    avx2::encode_unroll8_split::<0>(input, output, self.alphabet)
+                                }
+                            } else {
+                                unsafe { avx2::encode(input, output, self.alphabet) }
+                            }
+                        }
                     }
                 }
             };

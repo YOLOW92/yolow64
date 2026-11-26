@@ -6,8 +6,7 @@ use std::arch::global_asm;
 use std::arch::x86_64::*;
 
 /// Test-only switch for selecting experimental AVX2 encode loop variants.
-pub(crate) static ENCODE_VARIANT: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
+pub(crate) static ENCODE_VARIANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Test-only prefetch distance for the split 8-block encoder.
 pub(crate) static ENCODE_PREFETCH_DISTANCE: std::sync::atomic::AtomicUsize =

@@ -433,7 +433,9 @@ fn encode_to_writer_matches_encode() {
 
 #[test]
 fn exact_output_buffers_are_not_overwritten() {
-    for size in [1usize, 2, 3, 8, 12, 16, 24, 32, 44, 48, 64, 96, 128, 1024, 8192, 16384] {
+    for size in [
+        1usize, 2, 3, 8, 12, 16, 24, 32, 44, 48, 64, 96, 128, 1024, 8192, 16384,
+    ] {
         let input: Vec<u8> = (0..size).map(|i| (i * 73 + 19) as u8).collect();
         for (alphabet, padding, reference) in [
             (Alphabet::Standard, true, &STANDARD),
@@ -578,10 +580,558 @@ fn streaming_rejects_trailing_bytes_after_split_padding() {
                 let mut decoder = yolow64::Decoder::new(codec);
                 let mut out = Vec::new();
                 decoder.feed(b"TQ=", &mut out).unwrap();
-                assert_eq!(
-                    decoder.feed(b"= ", &mut out),
-                    Err(Error::InvalidPadding)
-                );
+                assert_eq!(decoder.feed(b"= ", &mut out), Err(Error::InvalidPadding));
+            }
+        }
+    }
+}
+
+#[test]
+fn validate_avx2_rejects_all_invalid_bytes_and_edge_cases() {
+    for alphabet in [Alphabet::Standard, Alphabet::UrlSafe] {
+        for padding in [true, false] {
+            let codec = Codec {
+                alphabet,
+                padding,
+                ignore_whitespace: false,
+            };
+            let is_valid = |b: u8| match alphabet {
+                Alphabet::Standard => b.is_ascii_alphanumeric() || b == b'+' || b == b'/',
+                Alphabet::UrlSafe => b.is_ascii_alphanumeric() || b == b'-' || b == b'_',
+            };
+            for len in [24usize, 96, 97, 98, 128, 300, 4096] {
+                let raw: Vec<u8> = (0..len).map(|i| (i * 53 + 7) as u8).collect();
+                let enc = codec.encode_to_string(&raw).unwrap().into_bytes();
+                assert_eq!(codec.validate(&enc), Ok(len));
+            }
+            // Exhaustive 0..=255 byte rejection across all 32 lanes inside a
+            // 160-byte (5-block) input, covering both asm and tail paths.
+            let base = vec![b'A'; 160];
+            for pos in [0usize, 1, 15, 16, 31, 32, 63, 95, 127, 128, 159] {
+                for byte in 0..=255u8 {
+                    let mut buf = base.clone();
+                    buf[pos] = byte;
+                    let got = codec.validate(&buf);
+                    if is_valid(byte) {
+                        assert_eq!(got, Ok(120), "valid byte {byte} at {pos}");
+                    } else if byte == b'=' && padding && pos == 159 {
+                        assert_eq!(got, Ok(119), "valid trailing pad at {pos}");
+                    } else if byte == b'=' {
+                        assert_eq!(got, Err(Error::InvalidPadding), "pad at {pos}");
+                    } else {
+                        assert_eq!(
+                            got,
+                            Err(Error::InvalidByte { byte, offset: pos }),
+                            "invalid byte {byte} at {pos} ({codec:?})"
+                        );
+                    }
+                }
+            }
+            // Non-zero trailing bits in last block after a 128-byte AVX2 head.
+            let mut bad_tail = vec![b'A'; 128];
+            if padding {
+                bad_tail.extend_from_slice(b"AB==");
+            } else {
+                bad_tail.extend_from_slice(b"AB");
+            }
+            assert_eq!(codec.validate(&bad_tail), Err(Error::InvalidPadding));
+        }
+    }
+}
+
+#[test]
+fn decode_streaming_exact_output_canary_and_unaligned() {
+    for alphabet in [Alphabet::Standard, Alphabet::UrlSafe] {
+        for padding in [true, false] {
+            let codec = Codec {
+                alphabet,
+                padding,
+                ignore_whitespace: false,
+            };
+            for len in [
+                0usize, 1, 8, 16, 64, 96, 128, 300, 1000, 4096, 4097, 8192, 65536,
+            ] {
+                let raw: Vec<u8> = (0..len).map(|i| (i * 41 + 3) as u8).collect();
+                let enc = codec.encode_to_string(&raw).unwrap().into_bytes();
+                for align_offset in [0usize, 1, 7, 15, 16] {
+                    let mut backing = vec![0xa5u8; align_offset + len + 32];
+                    let out = &mut backing[align_offset..align_offset + len];
+                    let n = codec.decode_streaming(&enc, out).unwrap();
+                    assert_eq!(n, len);
+                    assert_eq!(out, raw.as_slice());
+                    assert!(backing[..align_offset].iter().all(|&b| b == 0xa5));
+                    assert!(backing[align_offset + len..].iter().all(|&b| b == 0xa5));
+                }
+                if enc.len() >= 128 {
+                    let mut bad = enc.clone();
+                    let pos = enc.len() - 64;
+                    bad[pos] = b'!';
+                    let mut out = vec![0u8; len + 16];
+                    assert_eq!(
+                        codec.decode_streaming(&bad, &mut out),
+                        Err(Error::InvalidByte {
+                            byte: b'!',
+                            offset: pos
+                        })
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mime76_and_pem64_crlf_lf_exact_canaries_and_errors() {
+    for alphabet in [Alphabet::Standard, Alphabet::UrlSafe] {
+        let codec = Codec {
+            alphabet,
+            padding: true,
+            ignore_whitespace: true,
+        };
+        for (line_len, nl) in [
+            (76usize, &b"\r\n"[..]),
+            (76, &b"\n"[..]),
+            (64, &b"\r\n"[..]),
+            (64, &b"\n"[..]),
+        ] {
+            for raw_len in [48usize, 57, 96, 114, 171, 300, 4096, 16384] {
+                let raw: Vec<u8> = (0..raw_len).map(|i| (i * 67 + 13) as u8).collect();
+                let enc = Codec {
+                    ignore_whitespace: false,
+                    ..codec
+                }
+                .encode_to_string(&raw)
+                .unwrap()
+                .into_bytes();
+                let mut wire = Vec::new();
+                for chunk in enc.chunks(line_len) {
+                    wire.extend_from_slice(chunk);
+                    wire.extend_from_slice(nl);
+                }
+                // Exact-output canary check.
+                let mut backing = vec![0x5au8; 16 + raw_len + 16];
+                let out = &mut backing[16..16 + raw_len];
+                let n = codec.decode(&wire, out).unwrap();
+                assert_eq!(n, raw_len);
+                assert_eq!(out, raw.as_slice());
+                assert!(backing[..16].iter().all(|&b| b == 0x5a));
+                assert!(backing[16 + raw_len..].iter().all(|&b| b == 0x5a));
+
+                // Error offset preservation inside line 0, line 1, and tail.
+                if raw_len >= 300 {
+                    for pos in [0usize, 31, line_len - 1, line_len + nl.len() + 5] {
+                        let mut bad = wire.clone();
+                        bad[pos] = b'!';
+                        let mut scratch = vec![0u8; raw_len + 16];
+                        assert_eq!(
+                            codec.decode(&bad, &mut scratch),
+                            Err(Error::InvalidByte {
+                                byte: b'!',
+                                offset: pos
+                            }),
+                            "line_len={line_len} nl={nl:?} pos={pos} alphabet={alphabet:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn streaming_decoder_whitespace_bulk_and_exact_error_offsets() {
+    for alphabet in [Alphabet::Standard, Alphabet::UrlSafe] {
+        let codec = Codec {
+            alphabet,
+            padding: true,
+            ignore_whitespace: true,
+        };
+        let raw: Vec<u8> = (0..20_000).map(|i| (i * 89 + 17) as u8).collect();
+        let enc = Codec {
+            ignore_whitespace: false,
+            ..codec
+        }
+        .encode_to_string(&raw)
+        .unwrap()
+        .into_bytes();
+        let mut wire = Vec::new();
+        for (idx, chunk) in enc.chunks(76).enumerate() {
+            if idx % 5 == 0 {
+                wire.extend_from_slice(b"  \t");
+            }
+            wire.extend_from_slice(chunk);
+            wire.extend_from_slice(if idx % 2 == 0 { b"\r\n" } else { b"\n" });
+        }
+
+        // Valid multi-chunk streaming across non-aligned chunk sizes.
+        for chunk_size in [33usize, 100, 1024, 4096, 9000] {
+            let mut dec = yolow64::Decoder::new(codec);
+            let mut out = Vec::new();
+            for chunk in wire.chunks(chunk_size) {
+                dec.feed(chunk, &mut out).unwrap();
+            }
+            dec.finish(&mut out).unwrap();
+            assert_eq!(out, raw, "chunk_size={chunk_size} alphabet={alphabet:?}");
+        }
+
+        // Exact cross-chunk error offset preservation (including positions near
+        // 4 KiB staging boundaries and leftover 1..3 byte tails).
+        for bad_pos in [
+            0usize,
+            5,
+            75,
+            4090,
+            4093,
+            4094,
+            4095,
+            4096,
+            4097,
+            8191,
+            wire.len() - 10,
+        ] {
+            if matches!(wire[bad_pos], b' ' | b'\t' | b'\r' | b'\n' | b'=') {
+                continue;
+            }
+            let mut bad = wire.clone();
+            bad[bad_pos] = b'!';
+            let mut dec = yolow64::Decoder::new(codec);
+            let mut out = Vec::new();
+            let mut got = Ok(());
+            for chunk in bad.chunks(4096) {
+                if let Err(err) = dec.feed(chunk, &mut out) {
+                    got = Err(err);
+                    break;
+                }
+            }
+            assert_eq!(
+                got,
+                Err(Error::InvalidByte {
+                    byte: b'!',
+                    offset: bad_pos
+                }),
+                "bad_pos={bad_pos} alphabet={alphabet:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn short_encode_and_decode_exact_canaries_all_fast_sizes() {
+    for alphabet in [Alphabet::Standard, Alphabet::UrlSafe] {
+        for padding in [true, false] {
+            let codec = Codec {
+                alphabet,
+                padding,
+                ignore_whitespace: false,
+            };
+            for len in [8usize, 12, 16, 24, 32, 48, 64, 96, 128] {
+                let raw: Vec<u8> = (0..len).map(|i| (i * 131 + 29) as u8).collect();
+                let enc_len = codec.encoded_len(len).unwrap();
+                let mut enc_buf = vec![0x77u8; 16 + enc_len + 16];
+                let n = codec.encode(&raw, &mut enc_buf[16..16 + enc_len]).unwrap();
+                assert_eq!(n, enc_len);
+                assert!(enc_buf[..16].iter().all(|&b| b == 0x77));
+                assert!(enc_buf[16 + enc_len..].iter().all(|&b| b == 0x77));
+
+                let encoded = &enc_buf[16..16 + enc_len];
+                let mut dec_buf = vec![0x88u8; 16 + len + 16];
+                let m = codec.decode(encoded, &mut dec_buf[16..16 + len]).unwrap();
+                assert_eq!(m, len);
+                assert_eq!(&dec_buf[16..16 + len], raw.as_slice());
+                assert!(dec_buf[..16].iter().all(|&b| b == 0x88));
+                assert!(dec_buf[16 + len..].iter().all(|&b| b == 0x88));
+
+                // Inject an invalid byte at EVERY single non-padding offset.
+                let mut scratch = vec![0u8; len + 8];
+                for pos in 0..enc_len {
+                    if encoded[pos] == b'=' {
+                        continue;
+                    }
+                    let mut bad = encoded.to_vec();
+                    bad[pos] = b'!';
+                    assert_eq!(
+                        codec.decode(&bad, &mut scratch),
+                        Err(Error::InvalidByte {
+                            byte: b'!',
+                            offset: pos
+                        }),
+                        "len={len} pos={pos} codec={codec:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mime76_and_pem64_malformed_eol_and_edge_cases() {
+    for alphabet in [Alphabet::Standard, Alphabet::UrlSafe] {
+        let codec = Codec {
+            alphabet,
+            padding: true,
+            ignore_whitespace: true,
+        };
+        // Malformed `\rX` on line 1 (CR followed by non-LF valid char -> invalid length).
+        let mut bad_cr = Vec::new();
+        bad_cr.extend_from_slice(&[b'A'; 76]);
+        bad_cr.extend_from_slice(b"\r\n");
+        bad_cr.extend_from_slice(&[b'A'; 76]);
+        bad_cr.extend_from_slice(b"\rX");
+        let mut out = vec![0u8; 256];
+        assert_eq!(codec.decode(&bad_cr, &mut out), Err(Error::InvalidLength));
+
+        // Padding inside line 0 followed by another line must be rejected.
+        let mut early_pad = Vec::new();
+        early_pad.extend_from_slice(&[b'A'; 74]);
+        early_pad.extend_from_slice(b"==\r\n");
+        early_pad.extend_from_slice(&[b'A'; 76]);
+        early_pad.extend_from_slice(b"\r\n");
+        assert_eq!(
+            codec.decode(&early_pad, &mut out),
+            Err(Error::InvalidPadding)
+        );
+
+        // Single line ending with padding + CRLF and nothing after.
+        let mut single_pad = Vec::new();
+        single_pad.extend_from_slice(&[b'A'; 74]);
+        single_pad.extend_from_slice(b"==\r\n");
+        assert_eq!(codec.decode(&single_pad, &mut out), Ok(55));
+
+        // Mixed CRLF (line 0) + LF (line 1) + trailing whitespace only.
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(&[b'A'; 76]);
+        mixed.extend_from_slice(b"\r\n");
+        mixed.extend_from_slice(&[b'A'; 76]);
+        mixed.extend_from_slice(b"\n   \t\r\n");
+        assert_eq!(codec.decode(&mixed, &mut out[..114]), Ok(114));
+        assert_eq!(
+            codec.decode(&mixed, &mut out[..113]),
+            Err(Error::OutputTooSmall)
+        );
+    }
+}
+
+#[test]
+fn streaming_decoder_extreme_whitespace_and_split_padding() {
+    for alphabet in [Alphabet::Standard, Alphabet::UrlSafe] {
+        let codec = Codec {
+            alphabet,
+            padding: true,
+            ignore_whitespace: true,
+        };
+        // >4 KiB of pure whitespace between split padded bytes (`TQ` + 5000 spaces + `==`).
+        let spaces = vec![b' '; 5000];
+        let mut dec = yolow64::Decoder::new(codec);
+        let mut out = Vec::new();
+        dec.feed(b"TQ", &mut out).unwrap();
+        dec.feed(&spaces, &mut out).unwrap();
+        dec.feed(b"=", &mut out).unwrap();
+        dec.feed(&spaces, &mut out).unwrap();
+        dec.feed(b"=", &mut out).unwrap();
+        dec.feed(&spaces, &mut out).unwrap();
+        dec.finish(&mut out).unwrap();
+        assert_eq!(out, b"M");
+
+        // Invalid byte after >4 KiB pure whitespace following split padding.
+        let mut dec = yolow64::Decoder::new(codec);
+        let mut out = Vec::new();
+        dec.feed(b"TQ==", &mut out).unwrap();
+        dec.feed(&spaces, &mut out).unwrap();
+        assert_eq!(dec.feed(b"A", &mut out), Err(Error::InvalidPadding));
+
+        // Invalid byte placed right at the 4 KiB staging boundary with saved_used = 1, 2, 3.
+        for prefix_len in [1usize, 2, 3] {
+            let mut wire = vec![b'A'; 4096 + 64];
+            wire[0] = b' '; // force whitespace fast path
+            let bad_pos = 4096 - prefix_len;
+            wire[bad_pos] = b'!';
+            let mut dec = yolow64::Decoder::new(codec);
+            let mut out = Vec::new();
+            let err = dec.feed(&wire, &mut out).unwrap_err();
+            assert_eq!(
+                err,
+                Error::InvalidByte {
+                    byte: b'!',
+                    offset: bad_pos
+                },
+                "prefix_len={prefix_len} {alphabet:?}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn guard_page_no_oob_reads_or_writes() {
+    use std::ffi::c_void;
+
+    const PROT_NONE: i32 = 0;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const SC_PAGESIZE: i32 = 30;
+
+    unsafe extern "C" {
+        fn sysconf(name: i32) -> isize;
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: isize,
+        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut c_void, length: usize) -> i32;
+    }
+
+    struct GuardedBuf {
+        base: *mut u8,
+        total: usize,
+        usable_start: usize,
+        usable_len: usize,
+    }
+
+    impl GuardedBuf {
+        fn new(min_usable: usize) -> Self {
+            let page = unsafe { sysconf(SC_PAGESIZE) } as usize;
+            let usable_len = min_usable.max(1).div_ceil(page) * page;
+            let total = usable_len + 2 * page;
+            let ptr = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    total,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(ptr as isize, -1, "mmap failed");
+            assert_eq!(unsafe { mprotect(ptr, page, PROT_NONE) }, 0);
+            assert_eq!(
+                unsafe {
+                    mprotect(
+                        ptr.cast::<u8>().add(page + usable_len).cast(),
+                        page,
+                        PROT_NONE,
+                    )
+                },
+                0
+            );
+            Self {
+                base: ptr.cast::<u8>(),
+                total,
+                usable_start: page,
+                usable_len,
+            }
+        }
+
+        /// Slice ending strictly at the trailing `PROT_NONE` guard page.
+        fn end_aligned_mut(&mut self, len: usize) -> &mut [u8] {
+            assert!(len <= self.usable_len);
+            let off = self.usable_start + self.usable_len - len;
+            unsafe { std::slice::from_raw_parts_mut(self.base.add(off), len) }
+        }
+
+        /// Slice starting strictly at the leading `PROT_NONE` guard page.
+        fn start_aligned_mut(&mut self, len: usize) -> &mut [u8] {
+            assert!(len <= self.usable_len);
+            unsafe { std::slice::from_raw_parts_mut(self.base.add(self.usable_start), len) }
+        }
+    }
+
+    impl Drop for GuardedBuf {
+        fn drop(&mut self) {
+            unsafe {
+                munmap(self.base.cast(), self.total);
+            }
+        }
+    }
+
+    let mut in_guard = GuardedBuf::new(32 * 1024);
+    let mut out_guard = GuardedBuf::new(32 * 1024);
+
+    // Exhaustive small sizes plus 4 KiB / 8 KiB streaming boundaries.
+    let sizes: Vec<usize> = (0..=260)
+        .chain([511, 512, 513, 4095, 4096, 4097, 4100, 4119, 4120, 8192])
+        .collect();
+
+    for alphabet in [Alphabet::Standard, Alphabet::UrlSafe] {
+        for padding in [true, false] {
+            let codec = Codec {
+                alphabet,
+                padding,
+                ignore_whitespace: false,
+            };
+            for &len in &sizes {
+                let raw: Vec<u8> = (0..len).map(|i| (i * 59 + 11) as u8).collect();
+                let enc_len = codec.encoded_len(len).unwrap();
+
+                // Input flush against trailing guard page; output flush against trailing guard page.
+                let in_slice = in_guard.end_aligned_mut(len);
+                in_slice.copy_from_slice(&raw);
+                let out_slice = out_guard.end_aligned_mut(enc_len);
+                assert_eq!(codec.encode(in_slice, out_slice), Ok(enc_len));
+
+                // Also test start-aligned (16B aligned, flush against leading guard page)
+                // and streaming encode/decode.
+                let expected_enc = out_slice.to_vec();
+                let start_in = in_guard.start_aligned_mut(len);
+                start_in.copy_from_slice(&raw);
+                let start_out = out_guard.start_aligned_mut(enc_len);
+                assert_eq!(codec.encode_streaming(start_in, start_out), Ok(enc_len));
+                assert_eq!(start_out, expected_enc.as_slice());
+
+                // Decode + validate with encoded input flush against trailing guard page
+                // and decoded output flush against trailing guard page.
+                let enc_in = in_guard.end_aligned_mut(enc_len);
+                enc_in.copy_from_slice(&expected_enc);
+                assert_eq!(codec.validate(enc_in), Ok(len));
+                let dec_out = out_guard.end_aligned_mut(len);
+                assert_eq!(codec.decode(enc_in, dec_out), Ok(len));
+                assert_eq!(dec_out, raw.as_slice());
+
+                // Streaming decode with start-aligned 16B output and end-aligned output.
+                let dec_stream_start = out_guard.start_aligned_mut(len);
+                assert_eq!(codec.decode_streaming(enc_in, dec_stream_start), Ok(len));
+                assert_eq!(dec_stream_start, raw.as_slice());
+                let dec_stream_end = out_guard.end_aligned_mut(len);
+                assert_eq!(codec.decode_streaming(enc_in, dec_stream_end), Ok(len));
+                assert_eq!(dec_stream_end, raw.as_slice());
+            }
+        }
+
+        // MIME-76 & PEM-64 CRLF/LF guard-page check.
+        let ws_codec = Codec {
+            alphabet,
+            padding: true,
+            ignore_whitespace: true,
+        };
+        let strict = Codec {
+            ignore_whitespace: false,
+            ..ws_codec
+        };
+        for (line_len, nl) in [
+            (76usize, &b"\r\n"[..]),
+            (76, &b"\n"[..]),
+            (64, &b"\r\n"[..]),
+            (64, &b"\n"[..]),
+        ] {
+            for raw_len in [48usize, 57, 96, 114, 171, 300, 4096] {
+                let raw: Vec<u8> = (0..raw_len).map(|i| (i * 31 + 5) as u8).collect();
+                let enc = strict.encode_to_string(&raw).unwrap().into_bytes();
+                let mut wire = Vec::new();
+                for chunk in enc.chunks(line_len) {
+                    wire.extend_from_slice(chunk);
+                    wire.extend_from_slice(nl);
+                }
+                let in_slice = in_guard.end_aligned_mut(wire.len());
+                in_slice.copy_from_slice(&wire);
+                let out_slice = out_guard.end_aligned_mut(raw_len);
+                assert_eq!(ws_codec.decode(in_slice, out_slice), Ok(raw_len));
+                assert_eq!(out_slice, raw.as_slice());
             }
         }
     }

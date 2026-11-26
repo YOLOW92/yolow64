@@ -1,25 +1,36 @@
 mod decode;
+#[cfg(target_os = "linux")]
+mod decode_asm;
+mod decode_short;
 mod encode;
+#[cfg(target_os = "linux")]
+mod encode_asm;
 #[cfg(test)]
 pub(crate) mod lab;
 mod whitespace;
 
+#[cfg(test)]
+pub(crate) use decode::{decode, decode_any};
+pub(crate) use decode::{decode_any_with, decode_hash4_tail44, decode_with, validate_bulk};
 #[cfg(target_os = "linux")]
-pub(crate) use decode::decode_hash4_tail88;
-pub(crate) use decode::{
-    decode, decode_any, decode_hash4_tail44, decode12, decode16, decode24, decode44, decode88,
+pub(crate) use decode::{decode_hash4_tail88, decode_mime_lines};
+pub(crate) use decode_short::{
+    decode12, decode16, decode24, decode32, decode44, decode64, decode88, decode128, decode172,
 };
 pub(crate) use encode::{
-    encode, encode_8, encode_12, encode_16, encode_32, encode_load16, encode_unroll8_split,
+    encode, encode_8, encode_12, encode_16, encode_24, encode_32, encode_48, encode_64, encode_96,
+    encode_128, encode_load16, encode_unroll8_split,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use encode::{encode_fast_asm, encode_fast_asm_nt};
 pub(crate) use whitespace::{filter_whitespace, first_special};
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[cfg(target_os = "linux")]
     use super::decode::{HashParams, STD_HASH, decode_hash4};
     use super::encode::mulhi_epu16;
+    use super::*;
     use std::arch::x86_64::*;
     use std::mem::MaybeUninit;
 

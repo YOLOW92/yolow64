@@ -11,10 +11,10 @@ pub(crate) fn avx2_available() -> bool {
     *DETECTED.get_or_init(|| std::is_x86_feature_detected!("avx2"))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn bmi2_available() -> bool {
-    #[cfg(test)]
     if FORCE_NO_BMI2.with(|forced| forced.get()) {
         return false;
     }

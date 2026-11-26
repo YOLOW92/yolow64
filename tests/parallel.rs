@@ -226,3 +226,64 @@ fn parallel_rejects_trailing_unpadded_and_malformed_lengths() {
         }
     }
 }
+
+#[test]
+fn parallel_rejects_interior_padding_at_chunk_boundaries() {
+    for alphabet in [Alphabet::Standard, Alphabet::UrlSafe] {
+        let codec = Codec {
+            alphabet,
+            padding: true,
+            ignore_whitespace: false,
+        };
+        // Exact chunk boundary padding (`==` and `=`) across multiple thread
+        // counts and sizes (including default 4 MiB `decode_parallel`).
+        for (total_len, threads) in [
+            (512usize, 2usize),
+            (1024, 4),
+            (4096, 4),
+            (4096, 8),
+            (4 * 1024 * 1024, 4),
+        ] {
+            let quads = total_len / 4;
+            let per = quads / threads;
+            let chunk0_quads = if per >= 64 {
+                per & !63
+            } else {
+                per + usize::from(quads % threads > 0)
+            };
+            let chunk0_end = chunk0_quads * 4;
+
+            for pad_count in [1usize, 2] {
+                let mut bad = vec![b'A'; total_len];
+                for b in &mut bad[chunk0_end - pad_count..chunk0_end] {
+                    *b = b'=';
+                }
+                let mut single_out = vec![0xa5u8; total_len];
+                let single = codec.decode(&bad, &mut single_out);
+                assert_eq!(
+                    single,
+                    Err(Error::InvalidPadding),
+                    "single-thread must reject interior padding"
+                );
+
+                let mut par_out = vec![0xa5u8; total_len];
+                let par = codec.decode_parallel_with_threads(&bad, &mut par_out, threads);
+                assert_eq!(
+                    par,
+                    Err(Error::InvalidPadding),
+                    "decode_parallel_with_threads accepted interior padding (len={total_len}, threads={threads}, pad={pad_count}, {alphabet:?})"
+                );
+
+                if total_len >= 4 * 1024 * 1024 {
+                    let mut auto_out = vec![0xa5u8; total_len];
+                    let auto = codec.decode_parallel(&bad, &mut auto_out);
+                    assert_eq!(
+                        auto,
+                        Err(Error::InvalidPadding),
+                        "decode_parallel accepted interior padding (pad={pad_count}, {alphabet:?})"
+                    );
+                }
+            }
+        }
+    }
+}
