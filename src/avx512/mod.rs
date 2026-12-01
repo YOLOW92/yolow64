@@ -52,12 +52,13 @@ mod tests {
         }
         let has_vbmi = std::is_x86_feature_detected!("avx512vbmi");
 
-        let max_len = 532_865usize;
+        let max_len = 1_573_057usize;
         let input: Vec<u8> = (0..max_len).map(|i| (i * 73 + 19) as u8).collect();
         let lengths = [
             48usize, 49, 50, 51, 63, 64, 65, 95, 96, 97, 111, 112, 113, 191, 192, 193, 207, 208,
-            209, 383, 384, 385, 399, 400, 401, 783, 784, 785, 4096, 8575, 8576, 8577, 16384, 32768,
-            32769, 49151, 49152, 49153, 49154, 49155, 49344, 49345, 524288, 524289, 532865,
+            209, 383, 384, 385, 399, 400, 401, 575, 576, 577, 783, 784, 785, 4096, 8575, 8576,
+            8577, 16384, 32768, 32769, 49151, 49152, 49153, 49154, 49155, 49344, 49345, 393_216,
+            393_217, 524_288, 524_289, 1_572_864, 1_572_865, 1_573_056,
         ];
 
         for (alphabet, engine) in [
@@ -302,8 +303,10 @@ mod tests {
                 Alphabet::UrlSafe => b.is_ascii_alphanumeric() || b == b'-' || b == b'_',
             };
 
-            // Roundtrip + canary + alignment classes (including Bézout NT + >512 KiB L2/L3 crossover)
-            for &raw_len in &[192usize, 240, 384, 576, 3072, 6144, 36864, 37056, 393408] {
+            // Roundtrip + canary + alignment classes (including Bézout NT + >512 KiB & >2 MiB L2/L3 crossovers)
+            for &raw_len in &[
+                192usize, 240, 384, 576, 3072, 6144, 36864, 37056, 393408, 1_573_056,
+            ] {
                 let raw: Vec<u8> = (0..raw_len).map(|i| (i * 41 + 7) as u8).collect();
                 let enc = eng.encode(&raw).into_bytes();
                 assert!(enc.len().is_multiple_of(4));

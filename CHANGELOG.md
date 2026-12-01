@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.5.1 — 2026-12-01
+
+Critical AArch64 NEON bug fix, cross-API / cross-tier error parity and parallel-pool hardening, plus Zen 5 AVX-512 medium-encode and L3 contiguous-store decode improvements.
+
+### Critical & Correctness Fixes
+
+- **Fixed fatal AArch64 NEON decode truncation / UB / silent validation bypass (`src/decode.rs`, `src/neon.rs`)**:
+  - In v0.5.0, `neon::decode` was rewritten to consume 64-byte blocks while `src/decode.rs` still calculated `bulk_len` in 16-byte multiples, ignored `neon::decode`'s returned consumed count, and decoded only `&input[bulk_len..]` — leaving 12–36 uninitialized bytes in the output buffer and silently accepting invalid bytes in the skipped gap on ~75% of inputs `>= 64 B` (including every power-of-two length).
+  - Rewrote the AArch64 decode glue to compute exact 64-byte bulk chunks, verify `consumed == bulk_len`, process the remainder non-recursively via a 64-byte scratch buffer (`decode_short` / `decode_whitespace`), and preserve exact first-offset error reporting (`decode_short_slow` on strict tail error).
+  - Upgraded `src/neon.rs` with 2× unrolled `vsliq_n_u8` encode (`96 B → 128 B`) and decode (`128 B → 96 B` with dual error accumulators), added SIMD `neon::validate_bulk` (64 B + 16 B) wired into `Codec::validate`, and verified all **41/41 tests** (unit + `tests/scalar.rs` + `tests/parallel.rs`, including `PROT_NONE` guard pages and exhaustive 0..255 NEON tests) under `qemu-aarch64` (`aarch64-unknown-linux-gnu`).
+- **Fixed `len % 4 == 1` error-variant parity (`src/decode.rs`, `src/parallel.rs`)**:
+  - `decode_unchecked`, `decode_raw`, AVX2/AVX-512 strict decoders, and `decode_parallel` previously returned `Error::InvalidLength` before checking invalid bytes on malformed `len % 4 == 1` inputs (e.g., `b"A!AAA"`), disagreeing with `validate` and `Scalar` (`Error::InvalidByte { byte: b'!', offset: 1 }`). All APIs, SIMD tiers, and parallel decode now report identical errors.
+- **Hardened persistent parallel pool (`src/parallel.rs`)**:
+  - `dispatch_tasks` now recovers cleanly from `TryLockError::Poisoned` (safe because `WaitGuard::drop` always drains active workers before unlocking) and releases `dispatch_lock` before `resume_unwind`, preventing a worker panic from permanently disabling parallelism.
+  - `WaitGuard::wait_all` now yields (`std::thread::yield_now()`) after `WAIT_SPIN_ITERS = 4_096` spins to avoid livelock/starvation under CPU oversubscription.
+
+### AVX-512 Zen 5 Performance (`src/avx512/`)
+
+- **Medium encode fast path (`encode_asm.rs`)**: Load only the 3 core VBMI constants (`zmm16..18`) at entry and handle `< 576 B` with a 4-load `vpermb` fast path (zero `shuf1..3` loads, zero `vpermi2b`, masked 48 B load on `192..207 B`). On AMD EPYC Zen 5 (3-process medians): `192 B` `29.1 → 37.2 GB/s` (#1), `384 B` `52.2 → 59.2 GB/s` (#1), `512 B` `60.7 → 66.9 GB/s` (#1).
+- **L3 contiguous-store decode & two-tier `prefetchw` (`decode_vbmi_asm.rs`, `encode_asm.rs`)**:
+  - Switched VBMI decode above 512 KiB encoded from overlapping stores to 3×64 B contiguous non-splitting stores (`DEC_VBMI_4_CONTIG`), eliminating split-line Store Queue stalls on L3 RFO misses.
+  - Applied `+4096 B` write-intent `prefetchw` only in the L2-exit window (`384 KiB..1.5 MiB` encode / `512 KiB..2 MiB` decode) and dropped software prefetch above `1.5 MiB` / `2 MiB` to avoid STLB/MAB contention with hardware stream prefetchers.
+  - On AMD EPYC Zen 5 (3-process medians): **4 MiB decode** jumped from `36.8` to **`42.5 GB/s`** (#1 over `simdutf` `40.0` and `base64-turbo` `36.3`), **1 MiB decode** `46.5 GB/s` (#1), **16 KiB** `142.2 GB/s` encode / `104.2 GB/s` decode (#1), leading **52 of 55** benchmark cells across short, medium, large, and CRLF workloads.
+
+### Documentation & Tests
+
+- Removed non-existent `Codec::max_decoded_len` from `README.md` and `docs/README.zh-CN.md`; corrected `docs/API.md` parallel threshold wording to the actual `256 KiB` (note: the v0.5.0 changelog line stating `128 KiB / 192 KiB` was inaccurate) and updated obsolete BMI2 `pext` text.
+- Expanded `tests/scalar.rs`, `tests/parallel.rs`, `src/threshold_tests.rs`, `src/avx512/mod.rs`, and `src/neon.rs` to 59 x86-64 tests and 41 AArch64 tests (including 3 MiB `PROT_NONE` guard pages, `len % 4 == 1` parity, concurrent contention / park-unpark stress, and exhaustive 0..255 NEON encode/decode/validate).
+
 ## 0.5.0 — 2026-12-01
 
 Cross-disciplinary algorithmic, microarchitectural, and concurrency overhaul across AVX2, AVX-512, AArch64 NEON, scalar, and parallel paths, plus zero-overhead uninitialized and raw-pointer public APIs.

@@ -439,26 +439,40 @@ x86_global_asm!(
     shr $8, %r8                          // r8 = groups = body_len / 256
     and $255, %rdx                       // rdx = rem_bytes = body_len % 256 (0..252)
     // Once working set exits Zen 5's 1 MiB L2 (> 512 KiB encoded = 2048 groups),
-    // run 4-block overlapping + 3x write-intent prefetchw (+2048 on dst ONLY,
-    // avoiding L1d MAB contention from software read prefetches).
+    // switch from overlapping stores to 3x64B contiguous non-splitting stores
+    // (`DEC_VBMI_4_CONTIG`, eliminating split-line Store Queue stalls on L3 RFO
+    // misses):
+    // - 512 KiB..2 MiB encoded: +4096B write-intent `prefetchw` (L2-exit RFO window)
+    // - > 2 MiB encoded:        pure contiguous stores with no software prefetch
+    //   so hardware L2 stream prefetchers avoid STLB/MAB contention on large buffers.
     cmp $2048, %r8
     jbe .Ldv_swpipe_check
-    sub $12, %r8
+    vmovdqa64  320(%rcx), %zmm21
+    vmovdqa64  384(%rcx), %zmm22
+    vmovdqa64  448(%rcx), %zmm23
+    cmp $8192, %r8
+    jbe .Ldv_pfw4k_entry
     .p2align 5
-.Ldv_pfw4_loop:
-    prefetchw  2048(%rsi)
-    prefetchw  2112(%rsi)
-    prefetchw  2176(%rsi)
-    vmovdqu64  0(%rdi), %zmm0
-    vmovdqu64  64(%rdi), %zmm1
-    vmovdqu64  128(%rdi), %zmm2
-    vmovdqu64  192(%rdi), %zmm3
-    DEC_VBMI_DRAIN_4_SPILL
+.Ldv_contig_nopf_loop:
+    DEC_VBMI_4_CONTIG vmovdqu64
     add $256, %rdi
     add $192, %rsi
     dec %r8
-    jnz .Ldv_pfw4_loop
-    mov $12, %r8
+    jnz .Ldv_contig_nopf_loop
+    jmp .Ldv_tail_dispatch
+.Ldv_pfw4k_entry:
+    sub $24, %r8
+    .p2align 5
+.Ldv_pfw4k_loop:
+    prefetchw  4096(%rsi)
+    prefetchw  4160(%rsi)
+    prefetchw  4224(%rsi)
+    DEC_VBMI_4_CONTIG vmovdqu64
+    add $256, %rdi
+    add $192, %rsi
+    dec %r8
+    jnz .Ldv_pfw4k_loop
+    mov $24, %r8
 
 .Ldv_swpipe_check:
     cmp $3, %r8

@@ -1050,14 +1050,16 @@ fn guard_page_no_oob_reads_or_writes() {
         }
     }
 
-    let mut in_guard = GuardedBuf::new(96 * 1024);
-    let mut out_guard = GuardedBuf::new(96 * 1024);
+    let mut in_guard = GuardedBuf::new(3 * 1024 * 1024);
+    let mut out_guard = GuardedBuf::new(3 * 1024 * 1024);
 
-    // Exhaustive small sizes plus 4 KiB / 8 KiB streaming and 48 KiB prefetchw boundaries.
+    // Exhaustive small sizes plus 4 KiB / 8 KiB streaming, 48 KiB, 384 KiB, 512 KiB,
+    // and 1.5 MiB / 2 MiB two-tier AVX-512 prefetchw boundaries.
     let sizes: Vec<usize> = (0..=260)
         .chain([
-            511, 512, 513, 4095, 4096, 4097, 4100, 4119, 4120, 8192, 36864, 37056, 49151, 49152,
-            49153, 49344,
+            511, 512, 513, 575, 576, 577, 4095, 4096, 4097, 4100, 4119, 4120, 8192, 36864, 37056,
+            49151, 49152, 49153, 49344, 393_215, 393_216, 393_217, 393_408, 524_288, 524_289,
+            1_572_864, 1_572_865, 1_573_056,
         ])
         .collect();
 
@@ -1077,10 +1079,18 @@ fn guard_page_no_oob_reads_or_writes() {
                 in_slice.copy_from_slice(&raw);
                 let out_slice = out_guard.end_aligned_mut(enc_len);
                 assert_eq!(codec.encode(in_slice, out_slice), Ok(enc_len));
+                let expected_enc = out_slice.to_vec();
+
+                // Unchecked encode flush against trailing guard page.
+                let out_u_enc = out_guard.end_aligned_mut(enc_len);
+                assert_eq!(
+                    unsafe { codec.encode_unchecked(in_slice, out_u_enc.as_mut_ptr()) },
+                    enc_len
+                );
+                assert_eq!(out_u_enc, expected_enc.as_slice());
 
                 // Also test start-aligned (16B aligned, flush against leading guard page)
                 // and streaming encode/decode.
-                let expected_enc = out_slice.to_vec();
                 let start_in = in_guard.start_aligned_mut(len);
                 start_in.copy_from_slice(&raw);
                 let start_out = out_guard.start_aligned_mut(enc_len);
@@ -1103,10 +1113,18 @@ fn guard_page_no_oob_reads_or_writes() {
                 let dec_stream_end = out_guard.end_aligned_mut(len);
                 assert_eq!(codec.decode_streaming(enc_in, dec_stream_end), Ok(len));
                 assert_eq!(dec_stream_end, raw.as_slice());
+
+                // Unchecked decode flush against trailing guard page.
+                let out_u_dec = out_guard.end_aligned_mut(len);
+                assert_eq!(
+                    unsafe { codec.decode_unchecked(enc_in, out_u_dec.as_mut_ptr()) },
+                    Ok(len)
+                );
+                assert_eq!(out_u_dec, raw.as_slice());
             }
         }
 
-        // MIME-76 & PEM-64 CRLF/LF guard-page check.
+        // MIME-76 & PEM-64 CRLF/LF guard-page check (including > 256-line prefetch loop).
         let ws_codec = Codec {
             alphabet,
             padding: true,
@@ -1122,7 +1140,7 @@ fn guard_page_no_oob_reads_or_writes() {
             (64, &b"\r\n"[..]),
             (64, &b"\n"[..]),
         ] {
-            for raw_len in [48usize, 57, 96, 114, 171, 300, 4096] {
+            for raw_len in [48usize, 57, 96, 114, 171, 300, 4096, 20_000] {
                 let raw: Vec<u8> = (0..raw_len).map(|i| (i * 31 + 5) as u8).collect();
                 let enc = strict.encode_to_string(&raw).unwrap().into_bytes();
                 let mut wire = Vec::new();
@@ -1385,6 +1403,59 @@ fn streaming_all_64_byte_alignments_peeling_and_errors() {
                     }),
                     "decode_streaming error len={len} pos={pos}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_len_mod4_eq_1_error_parity_across_all_apis() {
+    use std::mem::MaybeUninit;
+
+    for alphabet in [Alphabet::Standard, Alphabet::UrlSafe] {
+        for padding in [true, false] {
+            let codec = Codec {
+                alphabet,
+                padding,
+                ignore_whitespace: false,
+            };
+            for len in [1usize, 5, 9, 13, 17, 33, 49, 65, 129, 257, 513] {
+                let mut valid_chars = vec![b'A'; len];
+                let mut with_bad = valid_chars.clone();
+                let bad_pos = (len / 2).min(len - 1);
+                with_bad[bad_pos] = b'!';
+                let mut with_pad = valid_chars.clone();
+                with_pad[0] = b'=';
+                let _ = &mut valid_chars;
+
+                for sample in [&valid_chars, &with_bad, &with_pad] {
+                    let expected = codec.validate(sample);
+                    assert!(expected.is_err(), "len={len} must fail");
+                    let mut out = vec![0u8; len + 16];
+                    assert_eq!(
+                        codec.decode(sample, &mut out),
+                        expected,
+                        "decode mismatch len={len} {codec:?}"
+                    );
+                    let mut out_uninit = vec![MaybeUninit::<u8>::uninit(); len + 16];
+                    assert_eq!(
+                        codec.decode_into_uninit(sample, &mut out_uninit),
+                        expected,
+                        "decode_into_uninit mismatch len={len} {codec:?}"
+                    );
+                    assert_eq!(
+                        unsafe { codec.decode_unchecked(sample, out.as_mut_ptr()) },
+                        expected,
+                        "decode_unchecked mismatch len={len} {codec:?}"
+                    );
+                    assert_eq!(
+                        unsafe {
+                            codec.decode_raw(sample.as_ptr(), sample.len(), out.as_mut_ptr())
+                        },
+                        expected,
+                        "decode_raw mismatch len={len} {codec:?}"
+                    );
+                }
             }
         }
     }

@@ -19,12 +19,12 @@
 
 ## 核心亮点
 
-- **模调度软件流水线 AVX-512 与 AVX2 内核（0.5 全面强化）**：运行时分派五档 x86-64 汇编内核（`Avx512Vbmi2 > Avx512Vbmi > Avx512Bw > Avx2 > Scalar`），引入乒乓双组模调度软件流水线、AVX-512 VBMI 重叠 64 字节存储与 L2/L3 写意图 `prefetchw` 门控。在 AMD EPYC Zen 5 上：短编码 **2.83–3.83 ns**、短解码 **2.50–4.11 ns**（18/18 项全部第一）；16 KiB 编码 **139.1 GB/s**、解码 **101.8 GB/s**（同核领先 `base64-turbo` +24–25%）；4 核并行 1 MiB 编码 **252.5 GB/s**、解码 **240.4 GB/s**。详见 [`benchmarks/cross-arch.md`](../benchmarks/cross-arch.md)。
+- **模调度软件流水线 AVX-512 与 AVX2 内核（0.5 全面强化）**：运行时分派五档 x86-64 汇编内核（`Avx512Vbmi2 > Avx512Vbmi > Avx512Bw > Avx2 > Scalar`），引入乒乓双组模调度软件流水线、L1/L2 重叠存储 + L3 连续存储 AVX-512 VBMI 解码与 L2/L3 写意图 `prefetchw` 门控。在 AMD EPYC Zen 5（v0.5.1）上：短编码 **1.95–2.69 ns**、短解码 **2.93–3.76 ns**（18/18 项全部第一）；16 KiB 编码 **142.2 GB/s**、解码 **104.2 GB/s**；4 MiB 解码 **42.5 GB/s**（领先 `simdutf` 与 `base64-turbo`）；4 核并行 1 MiB 编码 **252.5 GB/s**、解码 **240.4 GB/s**。详见 [`benchmarks/cross-arch.md`](../benchmarks/cross-arch.md)。
 - **短输入编解码全尺寸第一（18 / 18 项，8 B – 128 B）**：纯 128 位 XMM `encode_8`、零 `black_box` 内联汇编乘法原语与专属短解码内核，在 Intel i7-10700 上全部 9 项短编码延迟大幅下降 **18–33%**（**4.16–9.56 ns**），短解码保持 **3.94–10.24 ns**，包揽 18/18 项第一。
 - **全量校验大块解码与 24.7 GB/s 峰值 AVX2 编码**：单次调用统一 2×2 软件流水线解码（`yolow64_decode_std_any` / `url_any`）在 **100% 校验每个数据块与末尾填充位**下，于 i7-10700 8 KiB–1 MiB 维持 **21.95–22.45 GB/s**，4 MiB 达 **18.47 GB/s**；4×2 乒乓软件流水线 AVX2 编码达 **24.72 GB/s**（8 KiB）、**24.61 GB/s**（64 KiB）、**23.42 GB/s**（1 MiB）、**19.13 GB/s**（4 MiB，较 v0.4.0 提升 +31%）。
 - **任意解码地址对齐的 32/64 字节非临时流式写入**：基于数论模剥离（编码 $\gcd(4, 32/64) = 4$ 覆盖全部 4 字节对齐地址；解码基于 **Bézout 恒等式** $\gcd(3, 32/64) = 1$ 覆盖 **100% 任意对齐地址**）与 `vpermd+vpblendd` 3×32 B NT 打包，使 i7-10700 热流式解码跃升 **+46–62%**（**17.6–19.3 GB/s**），冷流式编码达 **11.0–12.4 GB/s**（冷缓存的 1.51–1.84×）；Zen 5 冷 NT64 流式达 **18.8–22.1 GB/s**（1.76–2.30×）。
 - **常驻自旋-休眠并行线程池（`features = ["parallel"]`）**：零依赖 `const` 初始化常驻线程池 + 滑雪租赁自旋休眠等待 + 超 LLC 多核 NT 流式扩展，i7-10700 8 核达 **108.3 GB/s** 编码 / **79.7 GB/s** 解码，Zen 5 4 核达 **252.5 GB/s** 编码 / **240.4 GB/s** 解码（1 MiB）及 **74.7 GB/s**（16 MiB 4T NT64 解码）。
-- **零开销未初始化切片与原始指针 API + 运行时零依赖**：新增安全未初始化写入 `encode_into_uninit` / `decode_into_uninit` 与 `unsafe` 极速直通 `encode_unchecked` / `encode_raw` / `decode_unchecked` / `decode_raw`（解码保持 100% 严格 RFC 4648 校验）；重写 AArch64 NEON（`vld3/vst4` + `vqtbl4q_u8`）与预移位标量查表路径。
+- **零开销未初始化切片与原始指针 API + 运行时零依赖**：新增安全未初始化写入 `encode_into_uninit` / `decode_into_uninit` 与 `unsafe` 极速直通 `encode_unchecked` / `encode_raw` / `decode_unchecked` / `decode_raw`（解码保持 100% 严格 RFC 4648 校验）；提供 2× 展开 AArch64 NEON 编解码与校验内核（`vld3/vst4` + `vqtbl4q_u8`，已通过 `qemu-aarch64` 全量功能验证）与预移位标量查表路径。
 
 ---
 
@@ -78,7 +78,7 @@ fn main() -> Result<(), yolow64::Error> {
 
 | 类别 | 方法 | 说明 |
 |---|---|---|
-| **零分配切片与未初始化** | `Codec::encode`, `Codec::decode`, `encode_into_uninit`, `decode_into_uninit`, `encoded_len`, `max_decoded_len` | 直接写入 `&mut [u8]` 或 `&mut [MaybeUninit<u8>]`，免预清零、无堆分配。 |
+| **零分配切片与未初始化** | `Codec::encode`, `Codec::decode`, `encode_into_uninit`, `decode_into_uninit`, `encoded_len` | 直接写入 `&mut [u8]` 或 `&mut [MaybeUninit<u8>]`，免预清零、无堆分配。 |
 | **原始指针直通（`unsafe`）** | `encode_unchecked`, `encode_raw`, `decode_unchecked`, `decode_raw` | 省去容量边界检查的零开销 / FFI 入口，解码保持 100% 严格 RFC 4648 校验。 |
 | **拥有型与追加 API** | `encode_to_string`, `append_encode`, `decode_to_vec`, `append_decode`, `encode_data_url` | 直接写入 `Vec` 预留容量，省去预先清零开销。 |
 | **流式与受限内存 I/O** | `Codec::encode_streaming`, `Codec::decode_streaming`, `Codec::encode_to_writer`, `Decoder::new / feed / finish` | 4 KiB 起启用 32/64 字节 NT 存储（编码 4 字节对齐、解码基于 Bézout 剥离支持任意对齐）、固定 64 KiB `Write` 缓冲与分块状态机。 |
@@ -101,20 +101,20 @@ fn main() -> Result<(), yolow64::Error> {
 
 ## 性能实测
 
-### AVX-512 与其他 CPU（v0.5.0）
+### AVX-512 与其他 CPU（v0.5.1）
 
 AMD EPYC Zen 5（InstaBox 云主机，AVX-512 VBMI/VBMI2）单核 3 进程中位数严格编解码，单位 GB/s，越高越好，三项依次为 `yolow64` / `base64-turbo` / `simdutf`，加粗为最快。
 
 | 输入 | 编码 | 解码 |
 |---:|---|---|
-| **1536 B** | **119.6** / 76.3 / 79.4 | **68.6** / 38.0 / 36.4 |
-| **8 KiB** | **137.1** / 120.8 / 95.9 | **99.7** / 79.7 / 48.9 |
-| **16 KiB** | **139.1** / 122.8 / 112.9 | **101.8** / 82.3 / 54.4 |
-| **256 KiB** | 91.3 / 91.6 / **91.9** | **94.9** / 81.7 / 57.1 |
-| **1 MiB** | **47.4** / 40.3 / 45.5 | **46.2** / 41.5 / 42.5 |
-| **4 MiB** | **38.8** / 34.1 / 29.8 | 36.8 / 36.8 / **41.5** |
+| **1536 B** | **123.2** / 80.3 / 81.3 | **70.2** / 37.7 / 36.4 |
+| **8 KiB** | **139.7** / 120.5 / 97.2 | **102.4** / 80.5 / 50.9 |
+| **16 KiB** | **142.2** / 130.5 / 112.7 | **104.2** / 83.5 / 55.4 |
+| **256 KiB** | **88.5** / 86.9 / **88.5** | **92.3** / 80.6 / 56.1 |
+| **1 MiB** | **46.1** / 41.5 / 44.4 | **46.5** / 41.9 / 42.6 |
+| **4 MiB** | **35.1** / 31.7 / 24.6 | **42.5** / 36.3 / 40.0 |
 
-同一 Zen 5 主机上：短编码 **2.83–3.83 ns**、短解码 **2.50–4.11 ns**（18/18 项全部第一）；CRLF MIME-76 解码 **42.9–56.9 GB/s**（4 KiB–64 KiB，2.3–3.1× `simdutf`）；4 核并行 1 MiB 编码 **252.5 GB/s**、解码 **240.4 GB/s**，16 MiB 4T NT64 解码 **74.7 GB/s**。Skylake-SP（BW 档，v0.4.0）与 Zen 3（AVX2，v0.4.0）数据见 [`benchmarks/cross-arch.md`](../benchmarks/cross-arch.md)。
+同一 Zen 5 主机（v0.5.1）上：短编码 **1.95–2.69 ns**、短解码 **2.93–3.76 ns**（18/18 项全部第一）；CRLF MIME-76 解码 **43.8–57.3 GB/s**（4 KiB–64 KiB，2.3–3.0× `simdutf`）。同主机 4 核并行（测于 v0.5.0）：1 MiB 编码 **252.5 GB/s**、解码 **240.4 GB/s**，16 MiB 4T NT64 解码 **74.7 GB/s**。Skylake-SP（BW 档，v0.4.0）与 Zen 3（AVX2，v0.4.0）数据见 [`benchmarks/cross-arch.md`](../benchmarks/cross-arch.md)。
 
 ### Intel i7-10700（AVX2）实测，测于 v0.5.0
 

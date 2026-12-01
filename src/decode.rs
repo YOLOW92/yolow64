@@ -133,6 +133,52 @@ impl Codec {
                 }
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        if !self.ignore_whitespace && input.len() >= 16 && neon_available() {
+            let mut end = input.len();
+            let mut pads = 0usize;
+            while end > 0 && pads < 2 && input[end - 1] == b'=' {
+                pads += 1;
+                end -= 1;
+            }
+            let shape_ok = if self.padding {
+                input.len().is_multiple_of(4) && matches!((end % 4, pads), (0, 0) | (2, 2) | (3, 1))
+            } else {
+                pads == 0 && end % 4 != 1
+            };
+            if shape_ok {
+                let bulk = end / 16 * 16;
+                // SAFETY: NEON detected above and `bulk <= end <= input.len()`.
+                let bulk_ok =
+                    bulk == 0 || unsafe { neon::validate_bulk(&input[..bulk], self.alphabet) };
+                if bulk_ok {
+                    let table = match self.alphabet {
+                        Alphabet::Standard => &STANDARD_DECODE_TABLE,
+                        Alphabet::UrlSafe => &URL_DECODE_TABLE,
+                    };
+                    let mut ok = true;
+                    let mut last = 0u8;
+                    for &b in &input[bulk..end] {
+                        let v = table[b as usize];
+                        if v == 0xff {
+                            ok = false;
+                            break;
+                        }
+                        last = v;
+                    }
+                    let rem = end % 4;
+                    if ok && !((rem == 2 && last & 15 != 0) || (rem == 3 && last & 3 != 0)) {
+                        return Ok(end / 4 * 3
+                            + match rem {
+                                2 => 1,
+                                3 => 2,
+                                _ => 0,
+                            });
+                    }
+                }
+                return self.validate_scalar(input);
+            }
+        }
         self.validate_scalar(input)
     }
 
@@ -442,7 +488,11 @@ impl Codec {
                 }
             }
         }
-        let exact_len = self.allocation_len(input)?;
+        let exact_len = match self.allocation_len(input) {
+            Ok(n) => n,
+            Err(err) if self.ignore_whitespace => return Err(err),
+            Err(_) => return self.validate_scalar(input),
+        };
         if exact_len == 0 {
             return Ok(0);
         }
@@ -707,45 +757,67 @@ impl Codec {
         #[cfg(target_arch = "aarch64")]
         if input.len() >= 64 && neon_available() {
             let _ = streaming;
-            let bulk_len = input.len().saturating_sub(4) / 16 * 16;
-            let tail = self.validate(&input[bulk_len..]).map_err(|err| match err {
-                Error::InvalidByte { byte, offset } => Error::InvalidByte {
-                    byte,
-                    offset: offset + bulk_len,
-                },
-                other => other,
-            });
-            let tail_len = match tail {
-                Ok(n) => n,
-                Err(_) if self.ignore_whitespace => return self.decode_whitespace(input, output),
-                Err(err) => return Err(err),
-            };
-            let prefix_len = bulk_len / 4 * 3;
-            let len = prefix_len + tail_len;
-            if output.len() < len {
-                if self.ignore_whitespace {
-                    return self.decode_whitespace(input, output);
-                }
-                return Err(Error::OutputTooSmall);
-            }
-            // SAFETY: runtime detection guarantees NEON, the input prefix has
-            // whole 16-byte blocks and output has sufficient capacity.
-            if let Err(offset) = unsafe { neon::decode(&input[..bulk_len], output, self.alphabet) }
-            {
-                if self.ignore_whitespace {
-                    return self.decode_whitespace(input, output);
-                }
-                return if input[offset] == b'=' {
-                    Err(Error::InvalidPadding)
+            let padded = input.len() >= 2 && input[input.len() - 2..].contains(&b'=');
+            let tail = if padded { 4 } else { 0 };
+            let bulk_len = input.len().saturating_sub(tail) / 64 * 64;
+            if bulk_len >= 64 {
+                // Tail length is at most 67 bytes (<= 51 decoded bytes).
+                let mut scratch = [MaybeUninit::<u8>::uninit(); 64];
+                let tail_res = if self.ignore_whitespace {
+                    self.decode_whitespace(&input[bulk_len..], &mut scratch)
                 } else {
-                    Err(Error::InvalidByte {
-                        byte: input[offset],
-                        offset,
-                    })
+                    self.decode_short(&input[bulk_len..], &mut scratch)
                 };
+                let tail_len = match tail_res {
+                    Ok(n) => n,
+                    Err(_) if self.ignore_whitespace => {
+                        return self.decode_whitespace(input, output);
+                    }
+                    // Preserve exact first-offset error priority when an earlier
+                    // invalid byte or padding error may also exist in `input[..bulk_len]`.
+                    Err(_) => return self.decode_short_slow(input, output),
+                };
+                let prefix_len = bulk_len / 4 * 3;
+                let len = prefix_len + tail_len;
+                if output.len() < len {
+                    if self.ignore_whitespace {
+                        return self.decode_whitespace(input, output);
+                    }
+                    return Err(Error::OutputTooSmall);
+                }
+                // SAFETY: runtime detection guarantees NEON, `bulk_len` is a
+                // whole multiple of 64 bytes, and `output` fits `prefix_len`.
+                match unsafe {
+                    neon::decode(&input[..bulk_len], &mut output[..prefix_len], self.alphabet)
+                } {
+                    Ok(consumed) => {
+                        debug_assert_eq!(consumed, bulk_len);
+                    }
+                    Err(offset) => {
+                        if self.ignore_whitespace {
+                            return self.decode_whitespace(input, output);
+                        }
+                        return if input[offset] == b'=' {
+                            Err(Error::InvalidPadding)
+                        } else {
+                            Err(Error::InvalidByte {
+                                byte: input[offset],
+                                offset,
+                            })
+                        };
+                    }
+                }
+                // SAFETY: `scratch[..tail_len]` is initialized and
+                // `prefix_len + tail_len == len <= output.len()`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        scratch.as_ptr(),
+                        output.as_mut_ptr().add(prefix_len),
+                        tail_len,
+                    );
+                }
+                return Ok(len);
             }
-            self.decode_uninit(&input[bulk_len..], &mut output[prefix_len..])?;
-            return Ok(len);
         }
         let _ = streaming;
         if !self.ignore_whitespace {
@@ -808,7 +880,9 @@ impl Codec {
         output: &mut [MaybeUninit<u8>],
         streaming: bool,
     ) -> Result<usize, Error> {
-        let len = self.allocation_len(input)?;
+        let Ok(len) = self.allocation_len(input) else {
+            return self.decode_short_slow(input, output);
+        };
         if output.len() < len {
             return Err(Error::OutputTooSmall);
         }
@@ -863,7 +937,9 @@ impl Codec {
         output: &mut [MaybeUninit<u8>],
         streaming: bool,
     ) -> Result<usize, Error> {
-        let len = self.allocation_len(input)?;
+        let Ok(len) = self.allocation_len(input) else {
+            return self.decode_short_slow(input, output);
+        };
         if output.len() < len {
             return Err(Error::OutputTooSmall);
         }
@@ -918,7 +994,9 @@ impl Codec {
         output: &mut [MaybeUninit<u8>],
         streaming: bool,
     ) -> Result<usize, Error> {
-        let len = self.allocation_len(input)?;
+        let Ok(len) = self.allocation_len(input) else {
+            return self.decode_short_slow(input, output);
+        };
         if output.len() < len {
             return Err(Error::OutputTooSmall);
         }

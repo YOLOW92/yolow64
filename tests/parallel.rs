@@ -287,3 +287,71 @@ fn parallel_rejects_interior_padding_at_chunk_boundaries() {
         }
     }
 }
+
+#[test]
+fn parallel_concurrent_contention_and_park_unpark_stress() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let raw = Arc::new(data(512 * 1024 + 17));
+    let encoded = Arc::new(STANDARD.encode_to_string(&raw).unwrap().into_bytes());
+    let enc_len = encoded.len();
+
+    let mut handles = Vec::new();
+    for tid in 0..8usize {
+        let raw = Arc::clone(&raw);
+        let encoded = Arc::clone(&encoded);
+        handles.push(std::thread::spawn(move || {
+            let mut enc_out = vec![0u8; enc_len];
+            let mut dec_out = vec![0u8; raw.len()];
+            for iter in 0..12usize {
+                let n = STANDARD
+                    .encode_parallel_with_threads(&raw, &mut enc_out, (tid + iter) % 4 + 1)
+                    .unwrap();
+                assert_eq!(n, enc_len);
+                assert_eq!(enc_out, *encoded);
+
+                let m = STANDARD
+                    .decode_parallel_with_threads(&encoded, &mut dec_out, (tid + iter) % 4 + 1)
+                    .unwrap();
+                assert_eq!(m, raw.len());
+                assert_eq!(dec_out, *raw);
+
+                // Exercise spin -> Condvar park -> SeqCst wakeup handshake between bursts.
+                if iter % 4 == 3 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn parallel_decode_len_mod4_eq_1_error_parity() {
+    for padding in [true, false] {
+        let codec = Codec {
+            alphabet: Alphabet::Standard,
+            padding,
+            ignore_whitespace: false,
+        };
+        for len in [5usize, 33, 65, 257, 262_145] {
+            let mut bad = vec![b'A'; len];
+            bad[1] = b'!';
+            let mut s_out = vec![0u8; len];
+            let mut p_out = vec![0u8; len];
+            let single = codec.decode(&bad, &mut s_out);
+            let par = codec.decode_parallel_with_threads(&bad, &mut p_out, 4);
+            assert_eq!(par, single, "len={len} padding={padding}");
+            assert_eq!(
+                single,
+                Err(Error::InvalidByte {
+                    byte: b'!',
+                    offset: 1
+                })
+            );
+        }
+    }
+}

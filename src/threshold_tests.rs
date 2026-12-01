@@ -326,8 +326,9 @@ fn all_simd_tiers_match_scalar_public_api() {
     .collect();
 
     let sizes = [
-        0usize, 1, 2, 3, 8, 12, 16, 24, 32, 47, 48, 49, 64, 96, 128, 192, 256, 383, 384, 511, 512,
-        513, 768, 1536, 4096, 8192, 49151, 49152, 49153, 65536, 65537,
+        0usize, 1, 2, 3, 8, 12, 16, 24, 32, 47, 48, 49, 64, 96, 128, 191, 192, 193, 207, 208, 209,
+        256, 383, 384, 511, 512, 513, 575, 576, 577, 768, 1536, 4096, 8192, 49151, 49152, 49153,
+        65536, 65537,
     ];
     let max_size = *sizes.last().unwrap();
     let master_raw: Vec<u8> = (0..max_size).map(|i| (i * 73 + 19) as u8).collect();
@@ -534,6 +535,20 @@ fn all_simd_tiers_match_scalar_public_api() {
                         "tier={tier:?} decode err mismatch pos={pos} byte={bad_b:#x}"
                     );
                 }
+            }
+
+            // Malformed `len % 4 == 1` inputs with invalid byte must match Scalar on every tier.
+            for &bad_len in &[5usize, 33, 65, 513] {
+                let mut malformed = vec![b'A'; bad_len];
+                malformed[1] = b'!';
+                FORCE_MAX_SIMD.with(|c| c.set(X86Simd::Scalar as u8));
+                let exp_dec = strict.decode_to_vec(&malformed);
+                FORCE_MAX_SIMD.with(|c| c.set(tier as u8));
+                assert_eq!(
+                    strict.decode_to_vec(&malformed),
+                    exp_dec,
+                    "tier={tier:?} len%4==1 err mismatch len={bad_len}"
+                );
             }
         }
     }

@@ -352,26 +352,53 @@ x86_global_asm!(
     mov %rsi, %r10                       // temp save dst_orig
     mov %r8, %r9                         // r9 = padding
     mov %r10, %r8                        // r8 = dst_orig
-    LOAD_VBMI_ENC_CONSTS
+    // Load only the 3 core VBMI constants first; medium inputs (< 576B) stay on
+    // a 3-constant 4-load vpermb fast path without touching shuf1..3 or vpermi2b.
+    vmovdqa64  0(%rcx), %zmm16
+    vmovdqa64  64(%rcx), %zmm17
+    vmovdqa64  128(%rcx), %zmm18
+    cmp $576, %rdx
+    jb .Lev_small_rem4
 
-    // Write-intent prefetch (4x prefetchw at +2048 on dst ONLY, matching Zen 5's
-    // L3 latency & L1d MAB budget) once working set exits 1 MiB L2 (> 384 KiB raw).
-    // Below 384 KiB, modulo-scheduled 4x2 ping-pong stays prefetch-free at 75-145 GB/s.
+    // Bulk path (>= 576B): load 3-load zero-split permutation tables shuf1..3.
+    vmovdqa64  192(%rcx), %zmm19
+    vmovdqa64  256(%rcx), %zmm20
+    vmovdqa64  320(%rcx), %zmm21
+
+    // L2/L3 memory-hierarchy regime selection:
+    // - <= 384 KiB:       4x2 ping-pong modulo-scheduled 3-load loop (prefetch-free)
+    // - 384 KiB..1.5 MiB: 3-load 4-block + prefetchw +4096B (L2-exit RFO window)
+    // - > 1.5 MiB:        3-load 4-block without software prefetch (avoids STLB/MAB
+    //                     contention with hardware stream prefetchers)
     cmp $393216, %rdx
     jbe .Lev_swpipe_entry
-    sub $2304, %rdx
+    cmp $1572864, %rdx
+    jbe .Lev_pfw4k_entry
+    sub $192, %rdx
     .p2align 5
-.Lev_loop4_pfw:
-    prefetchw 2048(%rsi)
-    prefetchw 2112(%rsi)
-    prefetchw 2176(%rsi)
-    prefetchw 2240(%rsi)
+.Lev_loop4_nopf:
     ENC_VBMI_4 0, 0, vmovdqu64
     add $192, %rdi
     add $256, %rsi
     sub $192, %rdx
-    ja .Lev_loop4_pfw
-    add $2304, %rdx
+    jae .Lev_loop4_nopf
+    add $192, %rdx
+    jmp .Lev_rem2
+
+.Lev_pfw4k_entry:
+    sub $3840, %rdx
+    .p2align 5
+.Lev_loop4_pfw4k:
+    prefetchw 4096(%rsi)
+    prefetchw 4160(%rsi)
+    prefetchw 4224(%rsi)
+    prefetchw 4288(%rsi)
+    ENC_VBMI_4 0, 0, vmovdqu64
+    add $192, %rdi
+    add $256, %rsi
+    sub $192, %rdx
+    ja .Lev_loop4_pfw4k
+    add $3840, %rdx
 
 .Lev_swpipe_entry:
     // Need >= 576 bytes (384B loop body + 192B drain) to enter the modulo-scheduled
@@ -408,6 +435,56 @@ x86_global_asm!(
     add $256, %rsi
     sub $192, %rdx
     jmp .Lev_rem4
+
+.Lev_small_rem4:
+    cmp $208, %rdx
+    jb .Lev_small_192
+    vpermb         0(%rdi), %zmm16, %zmm0
+    vpermb         48(%rdi), %zmm16, %zmm1
+    vpermb         96(%rdi), %zmm16, %zmm2
+    vpermb         144(%rdi), %zmm16, %zmm3
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpmultishiftqb %zmm1, %zmm17, %zmm1
+    vpmultishiftqb %zmm2, %zmm17, %zmm2
+    vpmultishiftqb %zmm3, %zmm17, %zmm3
+    vpermb         %zmm18, %zmm0, %zmm0
+    vpermb         %zmm18, %zmm1, %zmm1
+    vpermb         %zmm18, %zmm2, %zmm2
+    vpermb         %zmm18, %zmm3, %zmm3
+    vmovdqu64      %zmm0, 0(%rsi)
+    vmovdqu64      %zmm1, 64(%rsi)
+    vmovdqu64      %zmm2, 128(%rsi)
+    vmovdqu64      %zmm3, 192(%rsi)
+    add $192, %rdi
+    add $256, %rsi
+    sub $192, %rdx
+    jmp .Lev_small_rem4
+
+.Lev_small_192:
+    cmp $192, %rdx
+    jb .Lev_rem2
+    movabs $0x0000ffffffffffff, %rax
+    kmovq          %rax, %k1
+    vpermb         0(%rdi), %zmm16, %zmm0
+    vpermb         48(%rdi), %zmm16, %zmm1
+    vpermb         96(%rdi), %zmm16, %zmm2
+    vmovdqu8       144(%rdi), %zmm3{{%k1}}{{z}}
+    vpermb         %zmm3, %zmm16, %zmm3
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpmultishiftqb %zmm1, %zmm17, %zmm1
+    vpmultishiftqb %zmm2, %zmm17, %zmm2
+    vpmultishiftqb %zmm3, %zmm17, %zmm3
+    vpermb         %zmm18, %zmm0, %zmm0
+    vpermb         %zmm18, %zmm1, %zmm1
+    vpermb         %zmm18, %zmm2, %zmm2
+    vpermb         %zmm18, %zmm3, %zmm3
+    vmovdqu64      %zmm0, 0(%rsi)
+    vmovdqu64      %zmm1, 64(%rsi)
+    vmovdqu64      %zmm2, 128(%rsi)
+    vmovdqu64      %zmm3, 192(%rsi)
+    add $192, %rdi
+    add $256, %rsi
+    sub $192, %rdx
 
 .Lev_rem2:
     cmp $112, %rdx

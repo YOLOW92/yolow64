@@ -46,6 +46,10 @@ const MAX_TOTAL_WORKERS: usize = MAX_BG_WORKERS + 1;
 /// Spin iterations (~100–200 µs on x86-64) before parking on `Condvar`.
 const SPIN_ITERS: u32 = 8_000;
 
+/// Spin iterations in `WaitGuard::wait_all` before yielding the OS thread under
+/// CPU oversubscription.
+const WAIT_SPIN_ITERS: u32 = 4_096;
+
 /// Conservative fallback LLC size when neither CPUID nor sysfs reports one.
 const DEFAULT_CACHE_LIMIT: usize = 8 * 1024 * 1024;
 
@@ -224,8 +228,15 @@ impl WaitGuard {
         }
         for i in 0..self.active_bg {
             let slot = &POOL.slots[i];
+            let mut spins = 0u32;
             while slot.done_epoch.load(Ordering::Acquire) != self.ep {
-                std::hint::spin_loop();
+                if spins < WAIT_SPIN_ITERS {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                    spins = 0;
+                }
             }
         }
         self.waited = true;
@@ -244,7 +255,13 @@ impl Drop for WaitGuard {
 fn dispatch_tasks(tasks: &[TaskDescriptor], results: &mut [Result<usize, Error>]) -> Option<()> {
     let count = tasks.len();
     debug_assert!((2..=MAX_TOTAL_WORKERS).contains(&count));
-    let _lock = POOL.dispatch_lock.try_lock().ok()?;
+    // Recover cleanly if a previous caller unwound while holding `dispatch_lock`:
+    // `WaitGuard::drop` always drains every active worker before the lock releases.
+    let lock = match POOL.dispatch_lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
     let bg_needed = count - 1;
     POOL.ensure_workers(bg_needed);
     let active_bg = bg_needed.min(POOL.spawned.load(Ordering::Acquire));
@@ -296,6 +313,9 @@ fn dispatch_tasks(tasks: &[TaskDescriptor], results: &mut [Result<usize, Error>]
             }
         }
     }
+    // Release `dispatch_lock` before resuming any worker panic so the mutex is
+    // not poisoned unnecessarily.
+    drop(lock);
     if let Some(panic) = first_panic {
         std::panic::resume_unwind(panic);
     }
@@ -550,7 +570,9 @@ impl Codec {
         if self.ignore_whitespace || (self.padding && !input.len().is_multiple_of(4)) {
             return self.decode(input, output);
         }
-        let len = self.allocation_len(input)?;
+        let Ok(len) = self.allocation_len(input) else {
+            return self.decode(input, output);
+        };
         if output.len() < len {
             return Err(Error::OutputTooSmall);
         }
@@ -566,7 +588,7 @@ impl Codec {
         } else {
             let rem = input.len() % 4;
             if rem == 1 {
-                return Err(Error::InvalidLength);
+                return self.decode(input, output);
             }
             (input.len() - rem, rem)
         };

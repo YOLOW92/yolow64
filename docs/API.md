@@ -15,10 +15,10 @@ fastest to slowest: AVX-512 VBMI2, AVX-512 VBMI, AVX-512 BW/VL, AVX2, scalar.
 Every AVX-512 tier also requires AVX2 and POPCNT. The AVX-512 BW tier (CPUs
 without VBMI, such as Skylake-SP) is used from 512 B upward because shorter
 inputs do not repay the frequency licence; shorter inputs take the AVX2 path.
-AVX2 and BMI2 are independent CPU features and are detected separately. The
-BMI2 `pext` tails used by some short decode lengths run only when **both** AVX2
-and BMI2 are present. A CPU without AVX2 takes the scalar path. The same
-decoded bytes and the same validation rules are used on every path.
+AVX2 and BMI2 are detected independently; production short decode kernels run
+pure AVX2/XMM SIMD without requiring BMI2 `pext`. A CPU without AVX2 takes the
+scalar path (or NEON on AArch64). The same decoded bytes and the same validation
+rules are used on every path.
 
 ![CPU dispatch and fallback](figures/cpu-dispatch.svg)
 
@@ -74,6 +74,6 @@ The optional `parallel` feature adds:
 - `Codec::encode_parallel_with_threads(input, output, threads)`
 - `Codec::decode_parallel_with_threads(input, output, threads)`
 
-The parallel runtime uses a zero-dependency, lazily initialized persistent spin-then-park worker pool (64-byte cache-line-aligned slots, ski-rental spin before `Condvar` parking, `try_lock` contention/re-entrancy fallback to single-threaded execution, and panic-safe lifetime guards). Chunk 0 always runs on the calling thread, eliminating thread-spawn overhead down to 128 KiB (encode) / 192 KiB (decode). Within the detected LLC working-set window it scales across up to 8 cache-line-aligned workers; above the LLC limit it switches to multi-core non-temporal streaming (up to 4 workers) to saturate multi-channel DRAM bandwidth. Decode with `ignore_whitespace` currently falls back to the single-threaded path because whitespace changes the character grid. Interior parallel decode chunks reject `=` padding so invalid padding cannot hide at chunk boundaries. The `_with_threads` variants force a worker cap for experiments (clamped to available CPUs). The default APIs never spawn threads.
+The parallel runtime uses a zero-dependency, lazily initialized persistent spin-then-park worker pool (64-byte cache-line-aligned slots, ski-rental spin before `Condvar` parking, oversubscription spin-then-yield wait, `try_lock` contention/re-entrancy fallback to single-threaded execution, and panic-safe lifetime guards with mutex poison recovery). Chunk 0 always runs on the calling thread, enabling parallel dispatch from 256 KiB upward (both encode and decode). Within the detected LLC working-set window it scales across up to 8 cache-line-aligned workers; above the LLC limit it switches to multi-core non-temporal streaming (up to 4 workers) to saturate multi-channel DRAM bandwidth. Decode with `ignore_whitespace` currently falls back to the single-threaded path because whitespace changes the character grid. Interior parallel decode chunks reject `=` padding so invalid padding cannot hide at chunk boundaries. The `_with_threads` variants force a worker cap for experiments (clamped to available CPUs). The default APIs never spawn threads.
 
 Run `cargo run --example basic` for a compilable example.
