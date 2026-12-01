@@ -124,22 +124,25 @@ The libraries do not accept the same inputs. `native` means the library's own wh
 
 `benchmarks/compare/src/bin/api.rs` measures API overhead at 64 KiB, 1 MiB and 4 MiB. It includes `encode_slice`, `encode_to_string`, `append_encode`, `decode_slice`, `decode_to_vec`, `append_decode`, one-shot streaming, and 4 KiB streaming. Results are written to [`results/api.csv`](results/api.csv). The current implementation writes into spare `Vec` capacity instead of zero-filling it first, so owned and append APIs track the slice APIs closely at 64 KiB and 1 MiB.
 
-## Cold-buffer one-shot benchmark
+## Cold-buffer one-shot benchmark (v0.5.0)
 
-`benchmarks/compare/src/bin/encode_cold.rs` rotates through a 64 MiB arena instead of reusing one input/output pair. It measures warm `encode`, cold `encode`, and cold `encode_streaming` at 4 KiB–16 MiB. Cold `encode` falls to 5.4–6.8 GB/s from 4 KiB to 4 MiB; `encode_streaming` uses non-temporal stores from 4 KiB and recovers 7.8–10.8 GB/s (**1.45–1.62×**). Three-process medians are in [`results/encode_cold_combined.csv`](results/encode_cold_combined.csv); `encode_cold_summary.csv` and `encode_cold_raw.csv` are from the last process. Cold decode medians are in [`results/decode_cold_combined.csv`](results/decode_cold_combined.csv).
+`benchmarks/compare/src/bin/encode_cold.rs` and `decode_cold.rs` rotate through a 64 MiB arena instead of reusing one input/output pair. On Intel i7-10700 (3-process medians in [`results/encode_cold_combined.csv`](results/encode_cold_combined.csv) and [`results/decode_cold_combined.csv`](results/decode_cold_combined.csv)):
+
+- **Encode streaming (`vmovntdq %ymm`, `gcd(4, 32) = 4`)**: cold `encode` is 5.59–7.29 GB/s at 4 KiB–4 MiB; `encode_streaming` reaches **8.23–12.41 GB/s** (**1.47–1.84×**) and warm-stream reaches **21.3–22.9 GB/s** (16 KiB–1 MiB).
+- **Decode streaming (`vpermd+vpblendd` 3×32 B NT32, Bézout `gcd(3, 32) = 1`)**: warm-stream rose +46–62% over v0.4.0 to **17.60–19.31 GB/s** (4 KiB–4 MiB), and cold-stream reaches **10.72–11.37 GB/s** at 64 KiB–16 MiB (**1.31–1.58×** cold cached).
 
 `benchmarks/compare/src/bin/encode_memory.rs` measures peak RSS for `encode_to_string` versus `encode_to_writer`. At 256 MiB input the writer path peaks at about 258 MiB RSS versus 599 MiB for the owned string; [`results/encode_memory.csv`](results/encode_memory.csv) has the exact values.
 
-## Adaptive parallel API
+## Adaptive parallel API (v0.5.0)
 
 The crate has an optional `parallel` feature:
 
 ```toml
 [dependencies]
-yolow64 = { version = "0.4", features = ["parallel"] }
+yolow64 = { version = "0.5", features = ["parallel"] }
 ```
 
-`encode_parallel` / `decode_parallel` choose the worker count from the input size and the detected last-level cache, running chunk 0 on the calling thread and aligning chunks to 64-byte cache lines. Within the LLC working-set window they scale up to four workers (reaching **38.6–40.7 GB/s** encode and **37.2–39.6 GB/s** decode at 4 MiB on this i7-10700); above the LLC bandwidth limit they stay single-threaded on the streaming-store path. `encode_parallel_with_threads` / `decode_parallel_with_threads` let the caller force a worker cap for experiments.
+`encode_parallel` / `decode_parallel` use a zero-dependency `const`-initialized persistent spin-then-park worker pool (eliminating per-call OS thread creation), executing chunk 0 on the calling thread with 64-byte cache-line chunk alignment. Within the detected LLC working-set window they scale up to 8 workers; above the LLC limit they switch to multi-core non-temporal streaming (up to 4 workers). On i7-10700 (`taskset -c 0-7`, 3-run medians): encode reaches **108.31 GB/s** (1 MiB, 6.20×) and **70.79 GB/s** (4 MiB, 4.28×); decode reaches **79.68 GB/s** (512 KiB, 5.35×), **71.54 GB/s** (1 MiB, 4.65×), and **67.65 GB/s** (4 MiB, 4.46×). On AMD EPYC Zen 5 (`taskset -c 0-3`): encode reaches **252.52 GB/s** (1 MiB, 5.10×) and decode reaches **240.43 GB/s** (1 MiB, 5.34×) and **74.66 GB/s** (16 MiB 4T NT64, 3.46×). `encode_parallel_with_threads` / `decode_parallel_with_threads` let the caller force a worker cap for experiments.
 
 `benchmarks/compare/src/bin/parallel_encode.rs` measures 2–32 MiB with 1/2/4 workers and the automatic policy (three-process medians in [`results/parallel_encode_combined.csv`](results/parallel_encode_combined.csv)). `parallel_one.rs` measures one size/thread count per process. These thresholds should be re-measured on other hardware; the policy reads the LLC from CPUID on x86_64 and from sysfs on other Linux architectures.
 

@@ -6,8 +6,7 @@ mod encode_asm;
 mod whitespace;
 
 pub(crate) use decode::{
-    decode_any_with, decode_hash4_tail44, decode_hash4_tail88, decode_mime_lines, decode_with,
-    validate_bulk,
+    decode_any_full, decode_any_with, decode_mime_lines, decode_with, validate_bulk,
 };
 pub(crate) use decode_short::{
     decode12, decode16, decode24, decode32, decode44, decode64, decode88, decode128, decode172,
@@ -21,7 +20,7 @@ pub(crate) use whitespace::{filter_whitespace, first_special};
 #[cfg(test)]
 mod tests {
     use super::decode_asm::{
-        STD_PARAMS, URL_PARAMS, yolow64_decode_std4, yolow64_decode_std4_exact, yolow64_decode_url4,
+        STD_PARAMS, URL_PARAMS, yolow64_decode_std_any, yolow64_decode_url_any,
     };
     use super::encode::mulhi_epu16;
     use super::*;
@@ -75,31 +74,30 @@ mod tests {
         let std_enc = base64::engine::general_purpose::STANDARD.encode(&decoded);
         let url_enc = base64::engine::general_purpose::URL_SAFE.encode(&decoded);
 
-        // Spill variant writes 4 extra bytes past 96.
-        let mut out_spill = [0x55u8; 100];
-        // SAFETY: AVX2 is available and `out_spill` has 4 bytes of trailing room.
-        let status = unsafe {
-            yolow64_decode_std4(std_enc.as_ptr(), out_spill.as_mut_ptr(), 1, &STD_PARAMS)
-        };
-        assert_eq!(status, usize::MAX);
-        assert_eq!(&out_spill[..96], &decoded[..]);
-
-        // Exact variant writes strictly 96 bytes (canary at index 96 untouched).
+        // Unified std_any writes strictly 96 bytes (canary at index 96 untouched).
         let mut out_exact = [0xa5u8; 97];
-        // SAFETY: AVX2 is available; exact variant writes strictly 96 bytes.
+        // SAFETY: AVX2 is available; unified kernel writes strictly 96 bytes.
         let status = unsafe {
-            yolow64_decode_std4_exact(std_enc.as_ptr(), out_exact.as_mut_ptr(), 1, &STD_PARAMS)
+            yolow64_decode_std_any(
+                std_enc.as_ptr(),
+                out_exact.as_mut_ptr(),
+                128,
+                &STD_PARAMS,
+                0,
+            )
         };
         assert_eq!(status, usize::MAX);
         assert_eq!(&out_exact[..96], &decoded[..]);
         assert_eq!(out_exact[96], 0xa5);
 
-        let mut out_url = [0x55u8; 100];
-        // SAFETY: AVX2 is available and `out_url` has 4 bytes of trailing room.
-        let status =
-            unsafe { yolow64_decode_url4(url_enc.as_ptr(), out_url.as_mut_ptr(), 1, &URL_PARAMS) };
+        let mut out_url = [0x55u8; 97];
+        // SAFETY: AVX2 is available; unified kernel writes strictly 96 bytes.
+        let status = unsafe {
+            yolow64_decode_url_any(url_enc.as_ptr(), out_url.as_mut_ptr(), 128, &URL_PARAMS, 0)
+        };
         assert_eq!(status, usize::MAX);
         assert_eq!(&out_url[..96], &decoded[..]);
+        assert_eq!(out_url[96], 0x55);
     }
 
     #[test]

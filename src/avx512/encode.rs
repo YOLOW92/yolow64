@@ -40,12 +40,12 @@ pub(crate) unsafe fn encode_vbmi_asm(
 }
 
 /// Fast hand-scheduled AVX-512 VBMI non-temporal streaming encoder (`input.len() >= 48`,
-/// 16-byte aligned `output`). Encodes all input bytes including trailing 1..2 bytes
+/// 4-byte aligned `output`). Encodes all input bytes including trailing 1..2 bytes
 /// and optional `=` padding. Returns exact output bytes written.
 ///
 /// # Safety
 /// AVX-512F, AVX-512BW, AVX-512VL, and AVX-512VBMI must be available,
-/// `input.len() >= 48`, `output` must be 16-byte aligned and hold
+/// `input.len() >= 48`, `output` must be 4-byte aligned and hold
 /// `encoded_len(input.len())` bytes.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub(crate) unsafe fn encode_vbmi_asm_nt(
@@ -55,7 +55,7 @@ pub(crate) unsafe fn encode_vbmi_asm_nt(
     padding: bool,
 ) -> usize {
     debug_assert!(input.len() >= 48);
-    debug_assert_eq!(output.as_mut_ptr() as usize % 16, 0);
+    debug_assert_eq!(output.as_mut_ptr() as usize % 4, 0);
     let params = match alphabet {
         Alphabet::Standard => &STD_VBMI_ENC_PARAMS,
         Alphabet::UrlSafe => &URL_VBMI_ENC_PARAMS,
@@ -99,11 +99,11 @@ pub(crate) unsafe fn encode_bw_asm(
 }
 
 /// Hand-scheduled AVX-512 BW/VL (no-VBMI) non-temporal streaming encoder
-/// (`input.len() >= 48`, 16-byte aligned `output`).
+/// (`input.len() >= 48`, 4-byte aligned `output`).
 ///
 /// # Safety
 /// AVX-512F, AVX-512BW, and AVX-512VL must be available, `input.len() >= 48`,
-/// `output` must be 16-byte aligned and hold `input.len() / 3 * 4` bytes.
+/// `output` must be 4-byte aligned and hold `input.len() / 3 * 4` bytes.
 #[allow(dead_code)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub(crate) unsafe fn encode_bw_asm_nt(
@@ -112,7 +112,7 @@ pub(crate) unsafe fn encode_bw_asm_nt(
     alphabet: Alphabet,
 ) -> usize {
     debug_assert!(input.len() >= 48);
-    debug_assert_eq!(output.as_mut_ptr() as usize % 16, 0);
+    debug_assert_eq!(output.as_mut_ptr() as usize % 4, 0);
     let params = match alphabet {
         Alphabet::Standard => &STD_BW_ENC_PARAMS,
         Alphabet::UrlSafe => &URL_BW_ENC_PARAMS,

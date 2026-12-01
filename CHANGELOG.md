@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.5.0 — 2026-12-01
+
+Cross-disciplinary algorithmic, microarchitectural, and concurrency overhaul across AVX2, AVX-512, AArch64 NEON, scalar, and parallel paths, plus zero-overhead uninitialized and raw-pointer public APIs.
+
+### Modulo-Scheduled Software Pipelining & AVX2 Kernels (`src/avx2/`)
+
+- **Encode (`encode_asm.rs`, `encode.rs`)**:
+  - Replaced the 4-block bulk loop with **4×2 ping-pong modulo-scheduled software pipelining** (Lam, PLDI 1988; Rau, MICRO 1994), overlapping the next 4-block load bank with the current 4-block store bank to hide L1/L2 load latency and eliminate Intel false 4K aliasing stalls.
+  - Upgraded `yolow64_encode_avx2_nt` to **32-byte `vmovntdq %ymm`** with 4×2 software pipelining and **modular alignment peeling** using $\gcd(4, 32) = 4$, enabling NT32 streaming for every 4-byte-aligned output buffer (4× broader than v0.4.0's 16-byte requirement).
+  - Removed all `std::hint::black_box` barriers in short encoders via pinned pure `asm!` `vpmullw`/`vpmulhuw` helpers; rewrote `encode_8` as pure 128-bit XMM (zero `vzeroupper`, in-register `'='` blend) and eliminated redundant padding writes in `encode_16/32/64/128`.
+  - Measured on Intel i7-10700 (Comet Lake, `taskset -c 4`): short encode latency dropped **17.6–33.2%** across all 9 sizes (`8 B: 6.56 → 4.38 ns`, `12 B: 6.05 → 4.16 ns`, `16 B: 6.72 → 4.81 ns`, `24 B: 6.41 → 4.58 ns`, `32 B: 7.90 → 5.69 ns`, `48 B: 7.44 → 5.46 ns`, `64 B: 8.66 → 6.76 ns`, `96 B: 9.45 → 6.99 ns`, `128 B: 11.60 → 9.56 ns`); bulk encode jumped to **24.72 GB/s** (8 KiB), **24.61 GB/s** (64 KiB), **23.42 GB/s** (1 MiB), **19.13 GB/s** (4 MiB, +31%); warm NT32 streaming rose from `18.6–19.5` to **22.2–22.9 GB/s** and cold NT32 reached **11.0–12.4 GB/s** (1.51–1.84× cold cached).
+- **Decode (`decode_asm.rs`, `decode.rs`, `decode_short.rs`)**:
+  - Unified bulk + remainder + padded tail into single-call **`yolow64_decode_std_any`** and **`yolow64_decode_url_any`** with **2×2 ping-pong software pipelining**, L1/L2 vs L3/DRAM prefetch gating for both Standard and URL-safe alphabets, and a unified zero-spill XMM padded tail (`pad_mode ∈ {0, 1, 2}`).
+  - Upgraded **`yolow64_decode_std4_nt`** and **`yolow64_decode_url4_nt`** to **`vpermd + vpblendd` 3×32-byte `vmovntdq %ymm`** (cutting Port-5 packing uops per 4 blocks from 14 to 4) paired with **Bézout's identity alignment peeling** ($\gcd(3, 32) = 1$, $3^{-1} \equiv 11 \pmod{32}$) so **100% of output addresses** (every residue `dst % 32 ∈ 0..31`) enter 32-byte streaming stores.
+  - Added 2-line fused-tail MIME-76 pairing to URL-safe whitespace decoding, reordered MIME-76 stores and PEM-64 2-line unrolling with interior spill and L1/L2 prefetch gating.
+  - Marked `encode_uninit_with` / `decode_uninit_with` `#[inline(never)]` and `Codec::encode` / `Codec::decode` / `*_into_uninit` `#[inline(always)]` to eliminate callee-saved register spills on short paths.
+  - Measured on Intel i7-10700: 6-process median bulk decode reached **21.95 GB/s** (8 KiB), **21.93 GB/s** (16 KiB), **22.38 GB/s** (64 KiB), **22.45 GB/s** (256 KiB), **22.37 GB/s** (1 MiB), **18.47 GB/s** (4 MiB); 4 KiB medium decode rose `19.3 → 21.92 GB/s` (+13.6%); CRLF MIME-76 decode reached **16.51–16.64 GB/s** (64 KiB–1 MiB) and **14.05 GB/s** (4 MiB, +26.6%); `decode_streaming` warm-stream jumped **+46–62%** (`11.9–12.2 → 17.6–19.3 GB/s`) and cold-stream reached **10.7–11.4 GB/s** at 64 KiB–16 MiB.
+
+### AVX-512 VBMI / BW Refinements (`src/avx512/`)
+
+- Replaced `valignd`-stitched cached stores in `yolow64_decode_vbmi_any` with **overlapping 64-byte stores** + **4×2 ping-pong software pipelining** inside L1/L2 (eliminating 3 permute-pipe ops per 4 blocks) and switched above Zen 5's 1 MiB L2 (`> 512 KiB` encoded) to 4-block overlapping + write-intent `prefetchw +2048` only (RFO asymmetry: avoiding software `prefetcht0` competition for L1d MABs).
+- Upgraded `yolow64_encode_vbmi` with 4×2 software pipelining inside L1/L2 (`≤ 384 KiB`) and 4-block `prefetchw +2048` above L2 (`> 384 KiB`).
+- Extended NT64 streaming alignment peeling to **4-byte aligned outputs** on encode ($\gcd(4, 64) = 4$, both VBMI and BW) and **all 64 output alignment classes** on VBMI decode via **Bézout's identity** ($\gcd(3, 64) = 1$, $3^{-1} \equiv 43 \pmod{64}$).
+- Measured on AMD EPYC Zen 5 (InstaBox, 4-core VM): short encode **2.83–3.83 ns** and short decode **2.50–4.11 ns** (#1 in all 18/18 sizes); 3-process median decode **99.70 GB/s** (8 KiB) and **101.83 GB/s** (16 KiB, +24–25% over `base64-turbo` on the same core); `encode_streaming` cold **18.8–21.6 GB/s** (2.15–2.30× cold cached) and `decode_streaming` warm-stream **36.6–38.6 GB/s** / cold **17.4–22.1 GB/s** (1.76–2.20× cold cached).
+
+### Persistent Spin-Then-Park Parallel Pool & LLC-Aware Multi-Core Streaming (`src/parallel.rs`)
+
+- Replaced per-call `std::thread::scope` OS thread creation with a zero-dependency `const`-initialized persistent worker pool (64-byte cache-line-padded `WorkerSlot`s, **ski-rental** spin-then-park waiting based on Karlin–Manasse–McGeoch–Sleator 1994, `SeqCst` park/unpark handshake immune to lost wakeups, `try_lock` contention/re-entrancy fallback, and panic-unwind `WaitGuard` lifetime safety).
+- Lowered parallel thresholds to **128 KiB** (encode) / **192 KiB** (decode) and added **Little's Law** multi-core non-temporal streaming above LLC (`MAX_STREAM_WORKERS = 4`) so high-channel DDR5/EPYC systems saturate memory bandwidth across cores.
+- Measured 3-run medians:
+  - Intel i7-10700 (8C, `taskset -c 0-7`): encode **108.31 GB/s** (1 MiB, 6.20×) and **70.79 GB/s** (4 MiB, 4.28×); decode **79.68 GB/s** (512 KiB, 5.35×), **71.54 GB/s** (1 MiB, 4.65×), and **67.65 GB/s** (4 MiB, 4.46×).
+  - AMD EPYC Zen 5 (4C, `taskset -c 0-3`): encode **252.52 GB/s** (1 MiB, 5.10× super-linear L2 residency) and **151.76 GB/s** (4 MiB, 3.49×); decode **240.43 GB/s** (1 MiB, 5.34×), **107.57 GB/s** (4 MiB, 2.68×), **74.66 GB/s** (16 MiB 4T NT64, 3.46×), and **52.75 GB/s** (32 MiB 4T NT64, 2.44×).
+
+### AArch64 NEON, Scalar, Dispatch & New Public APIs
+
+- **New zero-overhead public APIs** (`src/encode.rs`, `src/decode.rs`):
+  - `Codec::encode_into_uninit` & `Codec::decode_into_uninit` (safe `&mut [MaybeUninit<u8>]` slice entry points with full short-path dispatch).
+  - `pub unsafe fn Codec::encode_unchecked`, `encode_raw`, `decode_unchecked`, `decode_raw` (zero capacity-check / raw-pointer FFI entry points while preserving 100% strict RFC 4648 validation on decode).
+- **AArch64 NEON (`src/neon.rs`)**: Rewrote `encode` (`vld3q_u8` + `vqtbl4q_u8` + `vst4q_u8`, 48 B → 64 B/iter) and `decode` (`vld4q_u8` + `vqtbl4q_u8`/`vqtbx4q_u8` 128-byte LUT + MSB error accumulation + `vst3q_u8`, 64 B → 48 B/iter, zero stack spill; Muła & Lemire, ACM TWEB 2018). Cross-compiled cleanly to `aarch64-apple-darwin` (not yet runtime-benchmarked on ARM64 silicon).
+- **Scalar & Dispatch (`src/tables.rs`, `src/cpu.rs`)**: Added pre-shifted 4×256 `u32` decode tables with bit-31 error bit and 2× unrolled raw-pointer scalar encode/decode loops; replaced `x86_simd()` 5-way match with unchecked cached enum transmute and replaced `stream_floor()` `OnceLock` with lock-free `AtomicUsize`.
+- **Verification**: All 56 unit/integration tests pass natively on Intel Comet Lake (i7-10700) and AMD EPYC Zen 5 (including Linux MMU `PROT_NONE` guard pages, exhaustive 0..64 byte NT peeling canaries, and all 6 new public APIs); `clippy -D warnings` and library builds verified on Linux x86-64, Windows x86-64 (`x86_64-pc-windows-gnu`), and `aarch64-apple-darwin`.
+
 ## 0.4.0 — 2026-11-27
 
 AVX-512 kernels with a five-tier runtime dispatch, cross-OS x86-64 assembly, and AVX2 short-decode / mid-size encode tuning.

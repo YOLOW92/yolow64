@@ -270,17 +270,6 @@ unsafe fn decode12_impl<const URL: bool>(
         _mm_shuffle_epi8(low_lut, bytes),
         _mm_shuffle_epi8(high_lut, high),
     );
-    if _mm_testz_si128(bad, bad) == 0 {
-        let offset = first_bad_lane128(bad);
-        return Err(if input[offset] == b'=' {
-            crate::Error::InvalidPadding
-        } else {
-            crate::Error::InvalidByte {
-                byte: input[offset],
-                offset,
-            }
-        });
-    }
     let values = if URL {
         let index = _mm_sub_epi8(high, _mm_cmpgt_epi8(bytes, _mm_set1_epi8(94)));
         _mm_add_epi8(bytes, _mm_shuffle_epi8(roll_lut, index))
@@ -292,6 +281,10 @@ unsafe fn decode12_impl<const URL: bool>(
     let groups = _mm_madd_epi16(pairs, _mm_set1_epi32(0x0001_1000));
     let shuffle = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, -1, -1, -1, -1, -1, -1, -1);
     let packed = _mm_shuffle_epi8(groups, shuffle);
+    if _mm_testz_si128(bad, bad) == 0 {
+        let offset = first_bad_lane128(bad);
+        return Err(short_error(input, offset));
+    }
     if _mm_extract_epi8::<8>(packed) != 0 {
         return Err(crate::Error::InvalidPadding);
     }
@@ -346,23 +339,6 @@ unsafe fn decode24_impl<const URL: bool>(
         _mm256_shuffle_epi8(low_lut, bytes),
         _mm256_shuffle_epi8(high_lut, high),
     );
-    if _mm256_testz_si256(bad, bad) == 0 {
-        let mask = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(bad, _mm256_setzero_si256())) as u32);
-        let lo_mask = mask & 0xffff;
-        let offset = if lo_mask != 0 {
-            lo_mask.trailing_zeros() as usize
-        } else {
-            8 + (mask >> 16).trailing_zeros() as usize
-        };
-        return Err(if input[offset] == b'=' {
-            crate::Error::InvalidPadding
-        } else {
-            crate::Error::InvalidByte {
-                byte: input[offset],
-                offset,
-            }
-        });
-    }
     let values = if URL {
         let index = _mm256_sub_epi8(high, _mm256_cmpgt_epi8(bytes, _mm256_set1_epi8(94)));
         _mm256_add_epi8(bytes, _mm256_shuffle_epi8(roll_lut, index))
@@ -378,6 +354,16 @@ unsafe fn decode24_impl<const URL: bool>(
     );
     let packed = _mm256_shuffle_epi8(groups, shuffle);
     let packed_hi = _mm256_extracti128_si256::<1>(packed);
+    if _mm256_testz_si256(bad, bad) == 0 {
+        let mask = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(bad, _mm256_setzero_si256())) as u32);
+        let lo_mask = mask & 0xffff;
+        let offset = if lo_mask != 0 {
+            lo_mask.trailing_zeros() as usize
+        } else {
+            8 + (mask >> 16).trailing_zeros() as usize
+        };
+        return Err(short_error(input, offset));
+    }
     if _mm_extract_epi8::<4>(packed_hi) != 0 {
         return Err(crate::Error::InvalidPadding);
     }
@@ -441,21 +427,6 @@ unsafe fn decode44_impl<const URL: bool>(
         _mm_shuffle_epi8(high_lut128, h1),
     );
     let bad_all = _mm256_or_si256(bad0, _mm256_zextsi128_si256(bad1));
-    if _mm256_testz_si256(bad_all, bad_all) == 0 {
-        let offset = if _mm256_testz_si256(bad0, bad0) == 0 {
-            first_bad_lane256(bad0)
-        } else {
-            28 + first_bad_lane128(bad1)
-        };
-        return Err(if input[offset] == b'=' {
-            crate::Error::InvalidPadding
-        } else {
-            crate::Error::InvalidByte {
-                byte: input[offset],
-                offset,
-            }
-        });
-    }
 
     let val0 = if URL {
         let idx0 = _mm256_sub_epi8(h0, _mm256_cmpgt_epi8(b0, _mm256_set1_epi8(94)));
@@ -487,6 +458,14 @@ unsafe fn decode44_impl<const URL: bool>(
     );
     let shuf1 = _mm_setr_epi8(6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1, -1, -1, -1);
     let p1 = _mm_shuffle_epi8(g1, shuf1);
+    if _mm256_testz_si256(bad_all, bad_all) == 0 {
+        let offset = if _mm256_testz_si256(bad0, bad0) == 0 {
+            first_bad_lane256(bad0)
+        } else {
+            28 + first_bad_lane128(bad1)
+        };
+        return Err(short_error(input, offset));
+    }
     if _mm_extract_epi8::<8>(p1) != 0 {
         return Err(crate::Error::InvalidPadding);
     }
@@ -561,23 +540,6 @@ unsafe fn decode88_impl<const URL: bool>(
         _mm256_shuffle_epi8(high_lut, h2),
     );
     let bad_all = _mm256_or_si256(_mm256_or_si256(bad0, bad1), bad2);
-    if _mm256_testz_si256(bad_all, bad_all) == 0 {
-        let offset = if _mm256_testz_si256(bad0, bad0) == 0 {
-            first_bad_lane256(bad0)
-        } else if _mm256_testz_si256(bad1, bad1) == 0 {
-            32 + first_bad_lane256(bad1)
-        } else {
-            56 + first_bad_lane256(bad2)
-        };
-        return Err(if input[offset] == b'=' {
-            crate::Error::InvalidPadding
-        } else {
-            crate::Error::InvalidByte {
-                byte: input[offset],
-                offset,
-            }
-        });
-    }
 
     let pair_mul = _mm256_set1_epi32(0x0140_0140);
     let quad_mul = _mm256_set1_epi32(0x0001_1000);
@@ -607,6 +569,16 @@ unsafe fn decode88_impl<const URL: bool>(
     let p1 = pack_block!(b1, h1);
     let p2 = pack_block!(b2, h2);
     let p2_hi = _mm256_extracti128_si256::<1>(p2);
+    if _mm256_testz_si256(bad_all, bad_all) == 0 {
+        let offset = if _mm256_testz_si256(bad0, bad0) == 0 {
+            first_bad_lane256(bad0)
+        } else if _mm256_testz_si256(bad1, bad1) == 0 {
+            32 + first_bad_lane256(bad1)
+        } else {
+            56 + first_bad_lane256(bad2)
+        };
+        return Err(short_error(input, offset));
+    }
     if _mm_extract_epi8::<10>(p2_hi) != 0 {
         return Err(crate::Error::InvalidPadding);
     }

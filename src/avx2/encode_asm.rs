@@ -1,9 +1,14 @@
 //! Hand-scheduled x86-64 System V AVX2 assembly kernels for Base64 encoding.
 //!
 //! Uses a single assembly entry sharing all 8 constants in `ymm8..ymm15` across
-//! the initial 24-byte block, counted 8-block (192B -> 256B) prefetch /
-//! no-prefetch hot loops (`dec; jnz`), 4-block / 1-block remainders, and the
-//! final overlapping 24-byte group.
+//! the initial 24-byte block, **modulo-scheduled 4×2 ping-pong software-pipelined**
+//! 8-block (192B -> 256B) hot loops (Lam PLDI 1988; Rau MICRO 1994), 4-block /
+//! 1-block remainders, and the final overlapping 24-byte group.
+//!
+//! Preloading the next 4 blocks into the opposite YMM bank (`ymm4..7` / `ymm0..3`)
+//! *before* storing the current 4 blocks eliminates Intel 4K-aliasing store-to-load
+//! hazards across consecutive groups, while the streaming kernel uses full 32-byte
+//! `vmovntdq %ymm` stores (aligned for any `dst % 4 == 0` via modular peeling).
 
 const fn repeat4(bytes: [u8; 4]) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -91,7 +96,7 @@ unsafe extern "sysv64" {
     ) -> usize;
 
     /// Encode all complete 3-byte groups of `input[..len]` (`len >= 24`) using
-    /// 16-byte non-temporal streaming stores (`dst` must be 16-byte aligned).
+    /// 32-byte non-temporal streaming stores (`dst` must be 32-byte aligned).
     /// Issues `sfence` before returning `len / 3 * 3`.
     pub(super) fn yolow64_encode_avx2_nt(
         src: *const u8,
@@ -144,10 +149,66 @@ x86_global_asm!(
     vpaddb    %ymm\t1, %ymm\reg, %ymm\reg
     .endm
 
-    // 4-block group: ALL 4 loads precede ALL 4 stores to defeat Intel Skylake
-    // 4K aliasing (rdi & 0xfff == rsi & 0xfff false store-to-load stalls!),
-    // while alternating disjoint scratch pairs (4,5) and (6,7) so Skylake's
-    // OoO engine smoothly overlaps p5 shuffles and p01 multiplies across blocks.
+    // Modulo-scheduled 4x2 ping-pong body (cached stores).
+    // Invariant: ymm0..3 hold raw input [0..96) (loaded from -4..+100).
+    // Preloads [92..196) into ymm4..7 before storing ymm0..3, then preloads
+    // next iteration's [188..292) into ymm0..3 before storing ymm4..7.
+    .macro ENC_SWPIPE_8
+    ENC_REG 0, 4, 5
+    ENC_REG 1, 6, 7
+    ENC_REG 2, 4, 5
+    ENC_REG 3, 6, 7
+    vmovdqu   92(%rdi), %ymm4
+    vmovdqu   116(%rdi), %ymm5
+    vmovdqu   140(%rdi), %ymm6
+    vmovdqu   164(%rdi), %ymm7
+    vmovdqu   %ymm0, 0(%rsi)
+    vmovdqu   %ymm1, 32(%rsi)
+    vmovdqu   %ymm2, 64(%rsi)
+    vmovdqu   %ymm3, 96(%rsi)
+    ENC_REG 4, 0, 1
+    ENC_REG 5, 2, 3
+    ENC_REG 6, 0, 1
+    ENC_REG 7, 2, 3
+    vmovdqu   188(%rdi), %ymm0
+    vmovdqu   212(%rdi), %ymm1
+    vmovdqu   236(%rdi), %ymm2
+    vmovdqu   260(%rdi), %ymm3
+    vmovdqu   %ymm4, 128(%rsi)
+    vmovdqu   %ymm5, 160(%rsi)
+    vmovdqu   %ymm6, 192(%rsi)
+    vmovdqu   %ymm7, 224(%rsi)
+    .endm
+
+    // Modulo-scheduled 4x2 ping-pong body (32-byte aligned non-temporal stores).
+    .macro ENC_SWPIPE_8_NT32
+    ENC_REG 0, 4, 5
+    ENC_REG 1, 6, 7
+    ENC_REG 2, 4, 5
+    ENC_REG 3, 6, 7
+    vmovdqu   92(%rdi), %ymm4
+    vmovdqu   116(%rdi), %ymm5
+    vmovdqu   140(%rdi), %ymm6
+    vmovdqu   164(%rdi), %ymm7
+    vmovntdq  %ymm0, 0(%rsi)
+    vmovntdq  %ymm1, 32(%rsi)
+    vmovntdq  %ymm2, 64(%rsi)
+    vmovntdq  %ymm3, 96(%rsi)
+    ENC_REG 4, 0, 1
+    ENC_REG 5, 2, 3
+    ENC_REG 6, 0, 1
+    ENC_REG 7, 2, 3
+    vmovdqu   188(%rdi), %ymm0
+    vmovdqu   212(%rdi), %ymm1
+    vmovdqu   236(%rdi), %ymm2
+    vmovdqu   260(%rdi), %ymm3
+    vmovntdq  %ymm4, 128(%rsi)
+    vmovntdq  %ymm5, 160(%rsi)
+    vmovntdq  %ymm6, 192(%rsi)
+    vmovntdq  %ymm7, 224(%rsi)
+    .endm
+
+    // 4-block group for remainders (all 4 loads precede all 4 stores).
     .macro ENC_GROUP4 base_in, base_out
     vmovdqu   (\base_in - 4)(%rdi), %ymm0
     vmovdqu   (\base_in + 20)(%rdi), %ymm1
@@ -163,8 +224,8 @@ x86_global_asm!(
     vmovdqu   %ymm3, (\base_out + 96)(%rsi)
     .endm
 
-    // Same 4-block group using 16-byte non-temporal stores.
-    .macro ENC_GROUP4_NT16 base_in, base_out
+    // 4-block group using 32-byte aligned non-temporal stores.
+    .macro ENC_GROUP4_NT32 base_in, base_out
     vmovdqu   (\base_in - 4)(%rdi), %ymm0
     vmovdqu   (\base_in + 20)(%rdi), %ymm1
     vmovdqu   (\base_in + 44)(%rdi), %ymm2
@@ -173,18 +234,10 @@ x86_global_asm!(
     ENC_REG 1, 6, 7
     ENC_REG 2, 4, 5
     ENC_REG 3, 6, 7
-    vmovntdq     %xmm0, (\base_out + 0)(%rsi)
-    vextracti128 $1, %ymm0, %xmm4
-    vmovntdq     %xmm4, (\base_out + 16)(%rsi)
-    vmovntdq     %xmm1, (\base_out + 32)(%rsi)
-    vextracti128 $1, %ymm1, %xmm5
-    vmovntdq     %xmm5, (\base_out + 48)(%rsi)
-    vmovntdq     %xmm2, (\base_out + 64)(%rsi)
-    vextracti128 $1, %ymm2, %xmm6
-    vmovntdq     %xmm6, (\base_out + 80)(%rsi)
-    vmovntdq     %xmm3, (\base_out + 96)(%rsi)
-    vextracti128 $1, %ymm3, %xmm7
-    vmovntdq     %xmm7, (\base_out + 112)(%rsi)
+    vmovntdq  %ymm0, (\base_out + 0)(%rsi)
+    vmovntdq  %ymm1, (\base_out + 32)(%rsi)
+    vmovntdq  %ymm2, (\base_out + 64)(%rsi)
+    vmovntdq  %ymm3, (\base_out + 96)(%rsi)
     .endm
 
     // Single 24B block -> 32B cached store (for small remainder).
@@ -194,17 +247,15 @@ x86_global_asm!(
     vmovdqu   %ymm0, \out_off(%rsi)
     .endm
 
-    // Single 24B block -> two 16-byte non-temporal stores.
-    .macro ENC_BLK_NT16 in_off, out_lo, out_hi
+    // Single 24B block -> 32B aligned non-temporal store.
+    .macro ENC_BLK_NT32 in_off, out_off
     vmovdqu   \in_off(%rdi), %ymm0
     ENC_REG 0, 1, 2
-    vmovntdq     %xmm0, \out_lo(%rsi)
-    vextracti128 $1, %ymm0, %xmm3
-    vmovntdq     %xmm3, \out_hi(%rsi)
+    vmovntdq  %ymm0, \out_off(%rsi)
     .endm
 
     // =========================================================================
-    // Cached AVX2 encoder: prologue + counted 8-block hot loops + tails
+    // Cached AVX2 encoder: prologue + modulo-scheduled 4x2 ping-pong hot loops
     // Args: rdi = src, rsi = dst, rdx = len (>= 24), rcx = params
     // Returns: rax = consumed input bytes (len / 3 * 3)
     // =========================================================================
@@ -221,8 +272,16 @@ x86_global_asm!(
     add $32, %rsi
     sub $24, %rdx
 
-    cmp $196, %rdx
+    // Need >= 292 bytes (192B loop body + 96B drain + 4B shifted-load slack)
+    // to enter the software-pipelined 4x2 loop without reading past src+len.
+    cmp $292, %rdx
     jb .Le_rem4
+
+    // Pipeline prologue: preload first 4-block group into ymm0..3.
+    vmovdqu   -4(%rdi), %ymm0
+    vmovdqu   20(%rdi), %ymm1
+    vmovdqu   44(%rdi), %ymm2
+    vmovdqu   68(%rdi), %ymm3
 
     // Prefetch 8 KiB ahead whenever > 8448 bytes remain (keeps 8 KiB L1-hot
     // without prefetch overhead while hiding L2/L3/DRAM latency at 16 KiB+).
@@ -234,8 +293,7 @@ x86_global_asm!(
     prefetcht0 8192(%rdi)
     prefetcht0 8256(%rdi)
     prefetcht0 8320(%rdi)
-    ENC_GROUP4 0, 0
-    ENC_GROUP4 96, 128
+    ENC_SWPIPE_8
     add $192, %rdi
     add $256, %rsi
     .p2align 4
@@ -244,19 +302,32 @@ x86_global_asm!(
     add $8448, %rdx
 
 .Le_loop8_nopf_entry:
-    cmp $196, %rdx
-    jb .Le_rem4
-    sub $196, %rdx
+    cmp $292, %rdx
+    jb .Le_drain
+    sub $292, %rdx
     .p2align 5
 .Le_loop8_nopf:
-    ENC_GROUP4 0, 0
-    ENC_GROUP4 96, 128
+    ENC_SWPIPE_8
     add $192, %rdi
     add $256, %rsi
     .p2align 4
     sub $192, %rdx
     jae .Le_loop8_nopf
-    add $196, %rdx
+    add $292, %rdx
+
+.Le_drain:
+    // Drain the preloaded 4-block group currently live in ymm0..3.
+    ENC_REG 0, 4, 5
+    ENC_REG 1, 6, 7
+    ENC_REG 2, 4, 5
+    ENC_REG 3, 6, 7
+    vmovdqu   %ymm0, 0(%rsi)
+    vmovdqu   %ymm1, 32(%rsi)
+    vmovdqu   %ymm2, 64(%rsi)
+    vmovdqu   %ymm3, 96(%rsi)
+    add $96, %rdi
+    add $128, %rsi
+    sub $96, %rdx
 
 .Le_rem4:
     cmp $100, %rdx
@@ -265,6 +336,7 @@ x86_global_asm!(
     add $96, %rdi
     add $128, %rsi
     sub $96, %rdx
+    jmp .Le_rem4
 
 .Le_rem1:
     cmp $28, %rdx
@@ -311,7 +383,8 @@ x86_global_asm!(
     YOLOW_END yolow64_encode_avx2
 
     // =========================================================================
-    // Streaming (NT16) AVX2 encoder — dst must be 16-byte aligned!
+    // Streaming (NT32) AVX2 encoder — dst MUST be 32-byte aligned!
+    // Uses 32-byte vmovntdq %ymm + 4x2 ping-pong software pipelining.
     // =========================================================================
     YOLOW_FN yolow64_encode_avx2_nt
     mov %rdi, %r8
@@ -320,15 +393,18 @@ x86_global_asm!(
     vmovdqu      0(%rdi), %xmm0
     vinserti128  $1, 8(%rdi), %ymm0, %ymm0
     ENC_ONE_YMM0 256(%rcx)
-    vmovntdq     %xmm0, 0(%rsi)
-    vextracti128 $1, %ymm0, %xmm3
-    vmovntdq     %xmm3, 16(%rsi)
+    vmovntdq     %ymm0, 0(%rsi)
     add $24, %rdi
     add $32, %rsi
     sub $24, %rdx
 
-    cmp $196, %rdx
-    jb .Lent_rem1
+    cmp $292, %rdx
+    jb .Lent_rem4
+
+    vmovdqu   -4(%rdi), %ymm0
+    vmovdqu   20(%rdi), %ymm1
+    vmovdqu   44(%rdi), %ymm2
+    vmovdqu   68(%rdi), %ymm3
 
     cmp $8448, %rdx
     jbe .Lent_loop8_nopf_entry
@@ -338,8 +414,7 @@ x86_global_asm!(
     prefetcht0 8192(%rdi)
     prefetcht0 8256(%rdi)
     prefetcht0 8320(%rdi)
-    ENC_GROUP4_NT16 0, 0
-    ENC_GROUP4_NT16 96, 128
+    ENC_SWPIPE_8_NT32
     add $192, %rdi
     add $256, %rsi
     .p2align 4
@@ -348,26 +423,47 @@ x86_global_asm!(
     add $8448, %rdx
 
 .Lent_loop8_nopf_entry:
-    cmp $196, %rdx
-    jb .Lent_rem1
-    sub $196, %rdx
+    cmp $292, %rdx
+    jb .Lent_drain
+    sub $292, %rdx
     .p2align 5
 .Lent_loop8_nopf:
-    ENC_GROUP4_NT16 0, 0
-    ENC_GROUP4_NT16 96, 128
+    ENC_SWPIPE_8_NT32
     add $192, %rdi
     add $256, %rsi
     .p2align 4
     sub $192, %rdx
     jae .Lent_loop8_nopf
-    add $196, %rdx
+    add $292, %rdx
+
+.Lent_drain:
+    ENC_REG 0, 4, 5
+    ENC_REG 1, 6, 7
+    ENC_REG 2, 4, 5
+    ENC_REG 3, 6, 7
+    vmovntdq  %ymm0, 0(%rsi)
+    vmovntdq  %ymm1, 32(%rsi)
+    vmovntdq  %ymm2, 64(%rsi)
+    vmovntdq  %ymm3, 96(%rsi)
+    add $96, %rdi
+    add $128, %rsi
+    sub $96, %rdx
+
+.Lent_rem4:
+    cmp $100, %rdx
+    jb .Lent_rem1
+    ENC_GROUP4_NT32 0, 0
+    add $96, %rdi
+    add $128, %rsi
+    sub $96, %rdx
+    jmp .Lent_rem4
 
 .Lent_rem1:
     cmp $28, %rdx
     jb .Lent_tail
     .p2align 4
 .Lent_loop1:
-    ENC_BLK_NT16 -4, 0, 16
+    ENC_BLK_NT32 -4, 0
     add $24, %rdi
     add $32, %rsi
     sub $24, %rdx
@@ -380,9 +476,7 @@ x86_global_asm!(
     vmovdqu      0(%rdi), %xmm0
     vinserti128  $1, 8(%rdi), %ymm0, %ymm0
     ENC_ONE_YMM0 256(%rcx)
-    vmovntdq     %xmm0, 0(%rsi)
-    vextracti128 $1, %ymm0, %xmm3
-    vmovntdq     %xmm3, 16(%rsi)
+    vmovntdq     %ymm0, 0(%rsi)
     add $24, %rdi
     add $32, %rsi
     sub $24, %rdx

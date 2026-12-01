@@ -13,6 +13,7 @@ pub(crate) enum X86Simd {
 
 #[cfg(target_arch = "x86_64")]
 impl X86Simd {
+    #[cfg(test)]
     #[inline]
     fn from_raw(v: u8) -> Self {
         match v {
@@ -22,6 +23,13 @@ impl X86Simd {
             2 => Self::Avx2,
             _ => Self::Scalar,
         }
+    }
+
+    #[inline(always)]
+    unsafe fn from_raw_unchecked(v: u8) -> Self {
+        debug_assert!((1..=5).contains(&v));
+        // SAFETY: callers only pass values stored from `X86Simd as u8` (`1..=5`).
+        unsafe { std::mem::transmute::<u8, Self>(v) }
     }
 }
 
@@ -59,11 +67,13 @@ fn detect_x86_simd_slow() -> X86Simd {
 
 /// Detect the highest supported x86-64 SIMD tier using a single relaxed atomic load.
 #[cfg(target_arch = "x86_64")]
-#[inline]
+#[inline(always)]
 pub(crate) fn x86_simd() -> X86Simd {
     let raw = X86_SIMD_CACHE.load(std::sync::atomic::Ordering::Relaxed);
     let detected = if raw != 0 {
-        X86Simd::from_raw(raw)
+        // SAFETY: `X86_SIMD_CACHE` is only ever populated with `level as u8`
+        // for a valid `X86Simd` variant (`1..=5`).
+        unsafe { X86Simd::from_raw_unchecked(raw) }
     } else {
         detect_x86_simd_slow()
     };
@@ -233,12 +243,28 @@ fn stream_floor_for(llc: Option<usize>) -> usize {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+static STREAM_FLOOR_CACHE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn init_stream_floor() -> usize {
+    let floor = stream_floor_for(llc_bytes());
+    STREAM_FLOOR_CACHE.store(floor, std::sync::atomic::Ordering::Relaxed);
+    floor
+}
+
 /// Cached stream floor for the current processor.
 #[cfg(target_arch = "x86_64")]
-#[inline]
+#[inline(always)]
 pub(crate) fn stream_floor() -> usize {
-    static FLOOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| stream_floor_for(llc_bytes()))
+    let cached = STREAM_FLOOR_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        cached
+    } else {
+        init_stream_floor()
+    }
 }
 
 #[cfg(target_arch = "aarch64")]

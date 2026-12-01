@@ -1139,3 +1139,253 @@ fn guard_page_no_oob_reads_or_writes() {
         }
     }
 }
+
+#[test]
+fn uninit_unchecked_and_raw_apis_match_safe_apis() {
+    use std::mem::MaybeUninit;
+
+    // Zero-length inputs must never dereference raw pointers (including null).
+    for codec in [
+        yolow64::STANDARD,
+        Codec {
+            alphabet: Alphabet::UrlSafe,
+            ..yolow64::STANDARD
+        },
+        Codec {
+            padding: false,
+            ..yolow64::STANDARD
+        },
+        Codec {
+            ignore_whitespace: true,
+            ..yolow64::STANDARD
+        },
+    ] {
+        assert_eq!(codec.encode_into_uninit(&[], &mut []), Ok(0));
+        assert_eq!(codec.decode_into_uninit(&[], &mut []), Ok(0));
+        unsafe {
+            assert_eq!(codec.encode_unchecked(&[], std::ptr::null_mut()), 0);
+            assert_eq!(
+                codec.encode_raw(std::ptr::null(), 0, std::ptr::null_mut()),
+                0
+            );
+            assert_eq!(codec.decode_unchecked(&[], std::ptr::null_mut()), Ok(0));
+            assert_eq!(
+                codec.decode_raw(std::ptr::null(), 0, std::ptr::null_mut()),
+                Ok(0)
+            );
+        }
+    }
+
+    // All short lengths 1..=180 plus medium/bulk thresholds with leading/trailing canaries.
+    let sizes: Vec<usize> = (1..=180)
+        .chain([255, 256, 384, 512, 768, 1024, 4096, 8192, 65536])
+        .collect();
+    let max_len = *sizes.last().unwrap();
+    let data: Vec<u8> = (0..max_len).map(|i| (i * 73 + 17) as u8).collect();
+
+    for (alphabet, padding, reference) in [
+        (Alphabet::Standard, true, &STANDARD),
+        (Alphabet::Standard, false, &STANDARD_NO_PAD),
+        (Alphabet::UrlSafe, true, &URL_SAFE),
+        (Alphabet::UrlSafe, false, &URL_SAFE_NO_PAD),
+    ] {
+        let codec = Codec {
+            alphabet,
+            padding,
+            ignore_whitespace: false,
+        };
+        for &len in &sizes {
+            let input = &data[..len];
+            let expected = reference.encode(input).into_bytes();
+            let enc_len = expected.len();
+
+            // 1. encode_into_uninit
+            let mut enc_buf = vec![MaybeUninit::new(0xa5u8); enc_len + 32];
+            assert_eq!(
+                codec.encode_into_uninit(input, &mut enc_buf[16..16 + enc_len]),
+                Ok(enc_len)
+            );
+            let raw_enc =
+                unsafe { std::slice::from_raw_parts(enc_buf.as_ptr().cast::<u8>(), enc_buf.len()) };
+            assert_eq!(&raw_enc[16..16 + enc_len], expected.as_slice());
+            assert!(raw_enc[..16].iter().all(|&b| b == 0xa5));
+            assert!(raw_enc[16 + enc_len..].iter().all(|&b| b == 0xa5));
+            if enc_len > 0 {
+                assert_eq!(
+                    codec.encode_into_uninit(input, &mut enc_buf[16..16 + enc_len - 1]),
+                    Err(Error::OutputTooSmall)
+                );
+            }
+
+            // 2. encode_unchecked + encode_raw
+            let mut unchecked_buf = vec![0x5au8; enc_len + 32];
+            let w1 = unsafe { codec.encode_unchecked(input, unchecked_buf[16..].as_mut_ptr()) };
+            assert_eq!(w1, enc_len);
+            assert_eq!(&unchecked_buf[16..16 + enc_len], expected.as_slice());
+            assert!(unchecked_buf[..16].iter().all(|&b| b == 0x5a));
+            assert!(unchecked_buf[16 + enc_len..].iter().all(|&b| b == 0x5a));
+
+            let mut raw_buf = vec![0x3cu8; enc_len + 32];
+            let w2 = unsafe {
+                codec.encode_raw(input.as_ptr(), input.len(), raw_buf[16..].as_mut_ptr())
+            };
+            assert_eq!(w2, enc_len);
+            assert_eq!(&raw_buf[16..16 + enc_len], expected.as_slice());
+            assert!(raw_buf[..16].iter().all(|&b| b == 0x3c));
+            assert!(raw_buf[16 + enc_len..].iter().all(|&b| b == 0x3c));
+
+            // 3. decode_into_uninit
+            let mut dec_buf = vec![MaybeUninit::new(0xa5u8); len + 32];
+            assert_eq!(
+                codec.decode_into_uninit(&expected, &mut dec_buf[16..16 + len]),
+                Ok(len)
+            );
+            let raw_dec =
+                unsafe { std::slice::from_raw_parts(dec_buf.as_ptr().cast::<u8>(), dec_buf.len()) };
+            assert_eq!(&raw_dec[16..16 + len], input);
+            assert!(raw_dec[..16].iter().all(|&b| b == 0xa5));
+            assert!(raw_dec[16 + len..].iter().all(|&b| b == 0xa5));
+            assert_eq!(
+                codec.decode_into_uninit(&expected, &mut dec_buf[16..16 + len - 1]),
+                Err(Error::OutputTooSmall)
+            );
+
+            // 4. decode_unchecked + decode_raw
+            let mut dec_u = vec![0x5au8; len + 32];
+            let r1 = unsafe { codec.decode_unchecked(&expected, dec_u[16..].as_mut_ptr()) };
+            assert_eq!(r1, Ok(len));
+            assert_eq!(&dec_u[16..16 + len], input);
+            assert!(dec_u[..16].iter().all(|&b| b == 0x5a));
+            assert!(dec_u[16 + len..].iter().all(|&b| b == 0x5a));
+
+            let mut dec_r = vec![0x3cu8; len + 32];
+            let r2 = unsafe {
+                codec.decode_raw(expected.as_ptr(), expected.len(), dec_r[16..].as_mut_ptr())
+            };
+            assert_eq!(r2, Ok(len));
+            assert_eq!(&dec_r[16..16 + len], input);
+            assert!(dec_r[..16].iter().all(|&b| b == 0x3c));
+            assert!(dec_r[16 + len..].iter().all(|&b| b == 0x3c));
+        }
+
+        // Strict validation parity on error inputs across short/bulk paths.
+        for &len in &[8usize, 12, 16, 24, 32, 48, 64, 96, 128, 256, 1024] {
+            let enc = reference.encode(&data[..len]).into_bytes();
+            let mut bad = enc.clone();
+            let bad_pos = enc.len() / 2;
+            bad[bad_pos] = b'!';
+            let mut safe_out = vec![0u8; len + 8];
+            let safe_err = codec.decode(&bad, &mut safe_out);
+            let mut u_out = vec![0u8; bad.len() / 4 * 3 + 4];
+            let unch_err = unsafe { codec.decode_unchecked(&bad, u_out.as_mut_ptr()) };
+            let raw_err = unsafe { codec.decode_raw(bad.as_ptr(), bad.len(), u_out.as_mut_ptr()) };
+            assert_eq!(
+                unch_err, safe_err,
+                "decode_unchecked error mismatch len={len}"
+            );
+            assert_eq!(raw_err, safe_err, "decode_raw error mismatch len={len}");
+            assert_eq!(
+                unch_err,
+                Err(Error::InvalidByte {
+                    byte: b'!',
+                    offset: bad_pos
+                })
+            );
+        }
+    }
+
+    // Whitespace mode with pure whitespace and mixed MIME lines via decode_unchecked/decode_raw.
+    let ws = Codec {
+        ignore_whitespace: true,
+        ..yolow64::STANDARD
+    };
+    unsafe {
+        assert_eq!(
+            ws.decode_unchecked(b"  \r\n\t ", std::ptr::null_mut()),
+            Ok(0)
+        );
+        let mut out = [0u8; 16];
+        assert_eq!(
+            ws.decode_raw(b" aG\tVs\nbG8= ".as_ptr(), 11, out.as_mut_ptr()),
+            Ok(5)
+        );
+        assert_eq!(&out[..5], b"hello");
+    }
+}
+
+#[test]
+fn streaming_all_64_byte_alignments_peeling_and_errors() {
+    // Exhaustively verifies gcd(4, 32/64) = 4 encode NT peeling and Bézout
+    // gcd(3, 32/64) = 1 decode NT peeling across EVERY offset 0..64.
+    let lengths = [4096usize, 4097, 4098, 4099, 8192, 16384];
+    let max_len = *lengths.last().unwrap();
+    let raw_all: Vec<u8> = (0..max_len).map(|i| (i * 47 + 13) as u8).collect();
+
+    for (alphabet, padding, reference) in [
+        (Alphabet::Standard, true, &STANDARD),
+        (Alphabet::UrlSafe, true, &URL_SAFE),
+        (Alphabet::Standard, false, &STANDARD_NO_PAD),
+    ] {
+        let codec = Codec {
+            alphabet,
+            padding,
+            ignore_whitespace: false,
+        };
+        for &len in &lengths {
+            let input = &raw_all[..len];
+            let expected = reference.encode(input).into_bytes();
+            let enc_len = expected.len();
+
+            for align in 0usize..64 {
+                // Encode streaming with exact canaries at every offset mod 64.
+                let mut ebuf = vec![0xa5u8; enc_len + 192];
+                let ebase = (64 - (ebuf.as_ptr() as usize % 64)) % 64 + align;
+                assert_eq!(
+                    codec.encode_streaming(input, &mut ebuf[ebase..ebase + enc_len]),
+                    Ok(enc_len)
+                );
+                assert_eq!(
+                    &ebuf[ebase..ebase + enc_len],
+                    expected.as_slice(),
+                    "encode_streaming len={len} align={align}"
+                );
+                assert!(ebuf[..ebase].iter().all(|&b| b == 0xa5));
+                assert!(ebuf[ebase + enc_len..].iter().all(|&b| b == 0xa5));
+
+                // Decode streaming with exact canaries at every offset mod 64.
+                let mut dbuf = vec![0x5au8; len + 192];
+                let dbase = (64 - (dbuf.as_ptr() as usize % 64)) % 64 + align;
+                assert_eq!(
+                    codec.decode_streaming(&expected, &mut dbuf[dbase..dbase + len]),
+                    Ok(len)
+                );
+                assert_eq!(
+                    &dbuf[dbase..dbase + len],
+                    input,
+                    "decode_streaming len={len} align={align}"
+                );
+                assert!(dbuf[..dbase].iter().all(|&b| b == 0x5a));
+                assert!(dbuf[dbase + len..].iter().all(|&b| b == 0x5a));
+            }
+
+            // Invalid-byte detection in peel prefix, NT loop body, and post-NT tail.
+            let mut dbuf = vec![0u8; len + 128];
+            let dbase = (64 - (dbuf.as_ptr() as usize % 64)) % 64 + 13; // arbitrary non-aligned mod 64
+            for &pos in &[0usize, 1, 7, 17, 63, 64, 255, enc_len / 2, enc_len - 5] {
+                if expected[pos] == b'=' {
+                    continue;
+                }
+                let mut bad = expected.clone();
+                bad[pos] = b'!';
+                assert_eq!(
+                    codec.decode_streaming(&bad, &mut dbuf[dbase..dbase + len]),
+                    Err(Error::InvalidByte {
+                        byte: b'!',
+                        offset: pos
+                    }),
+                    "decode_streaming error len={len} pos={pos}"
+                );
+            }
+        }
+    }
+}

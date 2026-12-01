@@ -28,9 +28,15 @@ decoded bytes and the same validation rules are used on every path.
 |---|---|
 | `Codec::encoded_len(input_len)` | Exact encoded capacity, or `None` on overflow |
 | `Codec::encode(input, output)` | Encoded bytes written, or an error; cache-friendly default |
-| `Codec::encode_streaming(input, output)` | One-shot encode with non-temporal stores from 4 KiB when the output is 16-byte aligned |
+| `Codec::encode_into_uninit(input, output)` | Safe encode directly into `&mut [MaybeUninit<u8>]` without pre-zeroing |
+| `Codec::encode_unchecked(input, output)` *(unsafe)* | Zero-capacity-check encode into raw `*mut u8`, returning bytes written |
+| `Codec::encode_raw(src, len, dst)` *(unsafe)* | Raw-pointer FFI encode (`len == 0` returns `0` without dereferencing pointers) |
+| `Codec::encode_streaming(input, output)` | One-shot encode with non-temporal stores from 4 KiB when `output` is 4-byte aligned (AVX2 / AVX-512) |
 | `Codec::decode(input, output)` | Decoded bytes written, or an error; exact-length short paths are selected automatically |
-| `Codec::decode_streaming(input, output)` | One-shot decode with non-temporal stores from 4 KiB when the output is 16-byte aligned |
+| `Codec::decode_into_uninit(input, output)` | Safe decode directly into `&mut [MaybeUninit<u8>]` without pre-zeroing |
+| `Codec::decode_unchecked(input, output)` *(unsafe)* | Zero-capacity-check decode into raw `*mut u8` with 100% strict RFC 4648 validation |
+| `Codec::decode_raw(src, len, dst)` *(unsafe)* | Raw-pointer FFI strict decode (`len == 0` returns `Ok(0)` without dereferencing pointers) |
+| `Codec::decode_streaming(input, output)` | One-shot decode with non-temporal stores from 4 KiB for any output alignment on AVX2 / AVX-512 VBMI (16-byte aligned on AVX-512 BW) |
 | `Codec::validate(input)` | Exact decoded length, or an error |
 | `Codec::encode_to_string(input)` | New encoded `String` |
 | `Codec::encode_to_writer(input, writer)` | Encode through a fixed 64 KiB output buffer to any `std::io::Write` |
@@ -40,13 +46,18 @@ decoded bytes and the same validation rules are used on every path.
 | `encode_data_url(mime, input)` | Standard padded data URL; MIME is not validated |
 | `decode_standard_compat(input)` | Standard decode with `base64` 0.23-compatible error text (`Result<Vec<u8>, String>`) |
 
-Owned and append APIs write into `Vec` spare capacity; they do not zero-fill the destination first.
+Owned, append, `*_into_uninit`, and `*_unchecked`/`*_raw` APIs write directly into uninitialized memory without zero-filling first.
 
-Input and output slices must be separate. On error, a caller-provided decode output can contain partial bytes and should be discarded. Errors are `InvalidByte { byte, offset }`, `InvalidLength`, `InvalidPadding`, or `OutputTooSmall`. An invalid-byte offset refers to the original input, including whitespace.
+Input and output ranges must not overlap. On error, a caller-provided decode output can contain partial bytes and should be discarded. For `decode_unchecked` / `decode_raw`, when `input` is non-empty and not pre-validated, `output` must be writable for at least `input.len() / 4 * 3 + 2` bytes because SIMD decoders validate concurrently while writing. Errors are `InvalidByte { byte, offset }`, `InvalidLength`, `InvalidPadding`, or `OutputTooSmall`. An invalid-byte offset refers to the original input, including whitespace.
 
 ## Streaming
 
-`Codec::encode_streaming` and `Codec::decode_streaming` are the one-shot slice streaming entry points. They write the output with non-temporal stores from 4 KiB upward when the output pointer is 16-byte aligned, avoiding the read-for-ownership that cached `encode`/`decode` pay when the output is not reused. Use the `*_streaming` methods for sockets, files, and compressors; use `encode`/`decode` when the same output buffer is reused or immediately reread from cache. At 16 MiB `encode` already switches to streaming stores automatically.
+`Codec::encode_streaming` and `Codec::decode_streaming` are the one-shot slice streaming entry points. From 4 KiB upward they use non-temporal stores (`vmovntdq %ymm` on AVX2, `vmovntdq %zmm` on AVX-512), avoiding the read-for-ownership that cached `encode`/`decode` pay when the output is not reused:
+
+- `encode_streaming` uses modular alignment peeling (`gcd(4, 32) = gcd(4, 64) = 4`), so any 4-byte-aligned output enters 32- or 64-byte NT stores.
+- `decode_streaming` uses Bézout's identity alignment peeling (`gcd(3, 32) = gcd(3, 64) = 1`), so **every** output alignment enters 32-byte (AVX2) or 64-byte (AVX-512 VBMI) NT stores on whitespace-free input (AVX-512 BW uses NT stores when 16-byte aligned).
+
+Use the `*_streaming` methods for sockets, files, and compressors; use `encode`/`decode` when the same output buffer is reused or immediately reread from cache. Above `3/7` of detected LLC, `encode` switches to streaming stores automatically.
 
 ![Encode write policy](figures/encode-streaming.svg)
 
@@ -63,6 +74,6 @@ The optional `parallel` feature adds:
 - `Codec::encode_parallel_with_threads(input, output, threads)`
 - `Codec::decode_parallel_with_threads(input, output, threads)`
 
-The automatic methods keep short inputs on the single-threaded path. Both `encode_parallel` and `decode_parallel` estimate the input+output working set against the detected last-level cache and use up to four cache-line-aligned workers while that working set fits (executing chunk 0 on the calling thread); above the cache limit they fall back to the single-thread streaming-store path when that is faster. Decode with `ignore_whitespace` currently falls back to the single-threaded path because whitespace changes the character grid. Interior parallel decode chunks reject `=` padding so invalid padding cannot hide at chunk boundaries. The `_with_threads` variants force a worker cap for experiments (the value is clamped to available CPUs). The default APIs never spawn threads.
+The parallel runtime uses a zero-dependency, lazily initialized persistent spin-then-park worker pool (64-byte cache-line-aligned slots, ski-rental spin before `Condvar` parking, `try_lock` contention/re-entrancy fallback to single-threaded execution, and panic-safe lifetime guards). Chunk 0 always runs on the calling thread, eliminating thread-spawn overhead down to 128 KiB (encode) / 192 KiB (decode). Within the detected LLC working-set window it scales across up to 8 cache-line-aligned workers; above the LLC limit it switches to multi-core non-temporal streaming (up to 4 workers) to saturate multi-channel DRAM bandwidth. Decode with `ignore_whitespace` currently falls back to the single-threaded path because whitespace changes the character grid. Interior parallel decode chunks reject `=` padding so invalid padding cannot hide at chunk boundaries. The `_with_threads` variants force a worker cap for experiments (clamped to available CPUs). The default APIs never spawn threads.
 
 Run `cargo run --example basic` for a compilable example.

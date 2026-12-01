@@ -1,57 +1,44 @@
-# Cross-architecture measurements (v0.4.0)
+# Cross-architecture measurements (v0.5.0 / v0.4.0)
 
-v0.4.0 adds AVX-512 kernels. They were measured on three further machines in
-addition to the Intel i7-10700 used by the main [comparison](README.md). All
-runs use the same deterministic inputs and the `yolow64-compare` harness
-(`taskset` to one core, fat LTO, Rust 1.99.0). Higher GB/s is better, lower ns
-is better.
+v0.5.0 refines the AVX-512 VBMI/BW kernels with overlapping 64-byte cached decode stores, 4×2 modulo-scheduled L1/L2 software pipelining, L2/L3 RFO-aware `prefetchw` gating, Bézout arbitrary-alignment NT64 decode peeling (`gcd(3, 64) = 1`), and a persistent spin-then-park multi-core pool with LLC-aware NT64 streaming.
 
-| Machine | CPU class | `yolow64` tier |
-|---|---|---|
-| AMD EPYC (Zen 5, cloud VM) | AVX-512 incl. VBMI, VBMI2 | `Avx512Vbmi2` |
-| Intel Xeon Platinum 8173M (Skylake-SP, cloud VM) | AVX-512 BW/VL, no VBMI | `Avx512Bw` (from 512 B) |
-| AMD Ryzen 7 5700X (Zen 3, KVM, 6 vCPU) | AVX2 + BMI2, no AVX-512 | `Avx2` |
+| Machine | CPU class | `yolow64` tier | Measured on |
+|---|---|---|---|
+| AMD EPYC (Zen 5, InstaBox 4C VM) | AVX-512 incl. VBMI, VBMI2 | `Avx512Vbmi2` | **v0.5.0** (3-process medians) |
+| Intel Xeon Platinum 8173M (Skylake-SP, cloud VM) | AVX-512 BW/VL, no VBMI | `Avx512Bw` (from 512 B) | v0.4.0 (single-session) |
+| AMD Ryzen 7 5700X (Zen 3, KVM, 6 vCPU) | AVX2 + BMI2, no AVX-512 | `Avx2` | v0.4.0 (3-process medians) |
 
-The Zen 3 raw files are in `results/zen3_*.csv` (three default
-processes, one `FULLCHECK=1` process, cold, API and parallel runs; the
-machine's other services were stopped for the run). The Zen 5 and Skylake-SP
-figures below are single-session medians from the development runs; their raw
-per-round files were not kept in this repository. All three machines are
-virtualised cloud hosts, so run-to-run noise at 4 MiB and above (L3 sharing) is
-considerable; Zen 5 4 MiB decode ranged 32.4–42.3 GB/s across runs.
+## AMD EPYC Zen 5 (AVX-512 VBMI / VBMI2, v0.5.0)
 
-## AMD EPYC Zen 5 (AVX-512 VBMI / VBMI2)
-
-Strict encode / decode, GB/s: `yolow64` / `base64-turbo` / `simdutf`.
+Three-process medians on an InstaBox 4-core AMD EPYC Zen 5 VM (`taskset -c 0` for single-core, `taskset -c 0-3` for parallel, Rust 1.99.0, fat LTO). Strict encode / decode in GB/s: `yolow64` / `base64-turbo` / `simdutf`.
 
 | Input | Encode | Decode |
 |---:|---|---|
-| 384 B | **66.0** / 48.6 / 57.9 | **54.0** / 30.2 / 27.4 |
-| 768 B | **99.0** / 66.3 / 96.0 | **80.2** / 27.1 / 28.3 |
-| 1536 B | **129.1** / 64.8 / 71.5 | **97.6** / 43.4 / 41.5 |
-| 4 KiB | **146.6** / 110.3 / 105.3 | **91.5** / 82.4 / 54.6 |
-| 8 KiB | **164.6** / 145.1 / 110.5 | **98.3** / 91.6 / 58.3 |
-| 16 KiB | **163.0** / 146.6 / 130.8 | **101.4** / 91.4 / 62.2 |
-| 64 KiB | 81.0 / **84.8** / 85.0 | 82.5 / **89.4** / 65.5 |
-| 256 KiB | 103.9 / **106.4** / 103.2 | **102.8** / 96.2 / 66.2 |
-| 1 MiB | **54.9** / 47.3 / 52.4 | **54.9** / 47.5 / 49.3 |
-| 4 MiB | **40.9** / 34.1 / 27.3 | 39.5 / 40.3 / **43.7** |
+| 192 B | 29.1 / 26.3 / **35.1** | **27.3** / 14.6 / 15.0 |
+| 256 B | 34.7 / 27.1 / **38.9** | **29.1** / 21.3 / 15.0 |
+| 384 B | 52.2 / 41.8 / **57.2** | **45.9** / 26.1 / 25.1 |
+| 512 B | 60.7 / 44.3 / **61.6** | **47.4** / 33.7 / 24.3 |
+| 1 KiB | **92.3** / 65.6 / 84.5 | **63.3** / 49.3 / 32.6 |
+| 1536 B | **119.6** / 76.3 / 79.4 | **68.6** / 38.0 / 36.4 |
+| 2 KiB | **118.9** / 79.3 / 101.9 | **88.7** / 67.3 / 42.9 |
+| 3 KiB | **131.7** / 105.0 / 122.5 | **91.8** / 62.0 / 53.6 |
+| 4 KiB | **130.7** / 97.0 / 96.5 | **89.9** / 71.5 / 46.9 |
+| 8 KiB | **137.1** / 120.8 / 95.9 | **99.7** / 79.7 / 48.9 |
+| 16 KiB | **139.1** / 122.8 / 112.9 | **101.8** / 82.3 / 54.4 |
+| 64 KiB | 70.9 / 73.8 / **75.1** | 71.5 / **77.7** / 58.1 |
+| 256 KiB | 91.3 / 91.6 / **91.9** | **94.9** / 81.7 / 57.1 |
+| 1 MiB | **47.4** / 40.3 / 45.5 | **46.2** / 41.5 / 42.5 |
+| 4 MiB | **38.8** / 34.1 / 29.8 | 36.8 / 36.8 / **41.5** |
 
-- Short inputs (8–128 B): encode 3.26–3.59 ns and decode 2.71–3.82 ns, first in
-  all 9 encode and all 9 decode sizes; decode is 3.2–4.0× `simdutf`.
-- 64 KiB sits at the 48 KiB L1d spill point and trails `base64-turbo` slightly
-  for both directions; 4 MiB decode is within the noise band quoted above.
-- MIME-76 CRLF decode (`yolow64` native, GB/s): 4 KiB 50.7, 64 KiB 67.6,
-  1 MiB 45.6, 4 MiB 41.4 (2.85–4.56× `simdutf`).
-- `encode_streaming` 13.98–26.30 GB/s and `decode_streaming` 14.51–24.98 GB/s on
-  cold buffers (1.89–2.68× and 1.82–2.10× the cached path).
-- Whitespace filter (`vpcompressb`, 4 KiB / 64 KiB, GB/s): 0 % whitespace
-  121.65 / 100.19, 1.5 % 120.71 / 103.23, 10 % 119.82 / 110.68; 1.37–6.70× the
-  AVX2 filter depending on density.
-- Same-core AVX2 → AVX-512 (768 B–256 KiB): VBMI encode 2.79–4.95×, decode
-  3.07–3.80×; BW tier encode 1.35–1.73×, decode 1.59–2.09×.
+- **Short inputs (8–128 B, single core)**: encode **2.83–3.83 ns** and decode **2.50–4.11 ns** (`48 B` decode **2.50 ns**, `12 B` decode **2.78 ns**, `8 B` decode **2.93 ns**), first in all 9 encode and all 9 decode sizes (1.7–3.7× faster than `base64-turbo`, 3.0–3.8× faster than `simdutf`).
+- **MIME-76 CRLF decode (`yolow64` native, GB/s)**: 4 KiB **42.9**, 64 KiB **56.9**, 1 MiB **39.4**, 4 MiB **36.8** (2.2–3.1× `simdutf`).
+- **Cold-buffer NT64 streaming**: `encode_streaming` cold **10.85–21.64 GB/s** (2.08–2.30× cold cached; warm-stream **26.4–28.6 GB/s** at 64 KiB–16 MiB); `decode_streaming` cold **10.65–22.08 GB/s** (1.76–2.20× cold cached; warm-stream **34.6–38.6 GB/s** at 64 KiB–4 MiB).
+- **4-core persistent parallel pool (`taskset -c 0-3`, 3-run medians)**:
+  - Encode: 1 MiB **252.52 GB/s** (5.10× over 1T `49.53 GB/s` via per-core 1 MiB L2 residency), 4 MiB **151.76 GB/s** (3.49×), 16 MiB **30.73 GB/s** (1.31×), 32 MiB **32.98 GB/s** (1.52×, 4T NT64).
+  - Decode: 1 MiB **240.43 GB/s** (5.34× over 1T `45.06 GB/s`), 4 MiB **107.57 GB/s** (2.68×), 16 MiB **74.66 GB/s** (3.46×, 4T NT64), 32 MiB **52.75 GB/s** (2.44×, 4T NT64).
+- Note: this cloud VM runs at a lower core frequency (~2.6 GHz) than the v0.4.0 host (all libraries scale proportionally; relative to `base64-turbo` on the same core, v0.5.0 widens the 8–16 KiB decode lead from +7–11% to **+24–25%**).
 
-## Intel Skylake-SP (AVX-512 BW, no VBMI)
+## Intel Skylake-SP (AVX-512 BW, no VBMI, v0.4.0)
 
 AVX-512 licence downclocking is real on this part: `perf stat` shows the
 clock falling from 2.201 to 1.820 GHz (−17.3 %), yet cycles fall 35.3 % and

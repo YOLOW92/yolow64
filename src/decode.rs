@@ -12,7 +12,7 @@ use crate::cpu::neon_available;
 use crate::cpu::{X86Simd, x86_simd};
 #[cfg(target_arch = "aarch64")]
 use crate::neon;
-use crate::tables::{STANDARD_DECODE_TABLE, URL_DECODE_TABLE};
+use crate::tables::{STANDARD_DEC_SHIFT, STANDARD_DECODE_TABLE, URL_DEC_SHIFT, URL_DECODE_TABLE};
 use crate::{Alphabet, Codec, Error, maybe_uninit_slice};
 
 impl Codec {
@@ -192,163 +192,300 @@ impl Codec {
     /// This is the default in-memory policy: the output stays cacheable below
     /// the last-level-cache crossover, which is best when the caller reuses or
     /// rereads the buffer.
-    #[inline]
+    #[inline(always)]
     pub fn decode(self, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+        self.decode_into_uninit(input, maybe_uninit_slice(output))
+    }
+
+    /// Decode into an uninitialized caller-provided buffer. On error the buffer
+    /// may contain a partial result.
+    ///
+    /// Identical to [`Codec::decode`] without requiring the caller to zero-fill
+    /// `output` beforehand (e.g. `Vec::spare_capacity_mut()` or `[MaybeUninit<u8>; N]`).
+    #[inline(always)]
+    pub fn decode_into_uninit(
+        self,
+        input: &[u8],
+        output: &mut [MaybeUninit<u8>],
+    ) -> Result<usize, Error> {
         #[cfg(target_arch = "x86_64")]
         if self.padding && !self.ignore_whitespace && input.len() >= 12 {
             let simd = x86_simd();
             if simd >= X86Simd::Avx512Vbmi {
-                let out = maybe_uninit_slice(output);
                 match input.len() {
                     12 if input[11] == b'=' && input[10] != b'=' => {
                         // SAFETY: AVX-512 VBMI detected and trailing padding checked.
-                        return unsafe { avx512::decode12(input, out, self.alphabet) };
+                        return unsafe { avx512::decode12(input, output, self.alphabet) };
                     }
                     16 if input[15] != b'=' => {
                         // SAFETY: AVX-512 VBMI detected; 16-byte input.
-                        return unsafe { avx512::decode16(input, out, self.alphabet) };
+                        return unsafe { avx512::decode16(input, output, self.alphabet) };
                     }
                     24 if input[22..24] == *b"==" => {
                         // SAFETY: AVX-512 VBMI detected and trailing padding checked.
-                        return unsafe { avx512::decode24(input, out, self.alphabet) };
+                        return unsafe { avx512::decode24(input, output, self.alphabet) };
                     }
                     32 if input[31] != b'=' => {
                         // SAFETY: AVX-512 VBMI detected; 32-byte input.
-                        return unsafe { avx512::decode32(input, out, self.alphabet) };
+                        return unsafe { avx512::decode32(input, output, self.alphabet) };
                     }
                     44 if input[43] == b'=' && input[42] != b'=' => {
                         // SAFETY: AVX-512 VBMI detected and trailing padding checked.
-                        return unsafe { avx512::decode44(input, out, self.alphabet) };
+                        return unsafe { avx512::decode44(input, output, self.alphabet) };
                     }
                     64 if input[63] != b'=' => {
                         // SAFETY: AVX-512 VBMI detected; 64-byte input.
-                        return unsafe { avx512::decode64(input, out, self.alphabet) };
+                        return unsafe { avx512::decode64(input, output, self.alphabet) };
                     }
                     88 if input[86..88] == *b"==" => {
                         // SAFETY: AVX-512 VBMI detected and trailing padding checked.
-                        return unsafe { avx512::decode88(input, out, self.alphabet) };
+                        return unsafe { avx512::decode88(input, output, self.alphabet) };
                     }
                     128 if input[127] != b'=' => {
                         // SAFETY: AVX-512 VBMI detected; 128-byte input.
-                        return unsafe { avx512::decode128(input, out, self.alphabet) };
+                        return unsafe { avx512::decode128(input, output, self.alphabet) };
                     }
                     172 if input[171] == b'=' && input[170] != b'=' => {
                         // SAFETY: AVX-512 VBMI detected and trailing padding checked.
-                        return unsafe { avx512::decode172(input, out, self.alphabet) };
+                        return unsafe { avx512::decode172(input, output, self.alphabet) };
                     }
-                    n if n >= 64 && n.is_multiple_of(64) && input[n - 1] != b'=' => {
-                        let len = n / 4 * 3;
-                        if out.len() < len {
-                            return Err(Error::OutputTooSmall);
-                        }
-                        // SAFETY: AVX-512 VBMI detected; input is a multiple of 64 bytes.
+                    n if n >= 64 && n.is_multiple_of(4) => {
+                        let pad_mode = if input[n - 1] != b'=' {
+                            0
+                        } else if input[n - 2] != b'=' {
+                            1
+                        } else {
+                            2
+                        };
+                        // SAFETY: AVX-512 VBMI detected; `n >= 64`, `n % 4 == 0`, trailing `=` checked.
                         return unsafe {
-                            avx512::decode_vbmi_any_with(
-                                input,
-                                &mut out[..len],
-                                self.alphabet,
-                                false,
-                            )
-                        }
-                        .map(|_| len)
-                        .map_err(|offset| self.simd_error(input, offset));
+                            avx512::decode_vbmi_full(input, output, self.alphabet, false, pad_mode)
+                        };
                     }
                     n if n >= 64 => {
-                        return self.decode_strict_avx512_vbmi_with(input, out, false);
+                        return self.decode_strict_avx512_vbmi_with(input, output, false);
                     }
                     n if n >= 32 => {
-                        return self.decode_strict_avx2_with(input, out, false);
+                        return self.decode_strict_avx2_with(input, output, false);
                     }
                     _ => {}
                 }
             } else if simd >= X86Simd::Avx2 {
-                let out = maybe_uninit_slice(output);
                 match input.len() {
                     12 if input[11] == b'=' && input[10] != b'=' => {
                         // SAFETY: AVX2 is available and trailing padding was checked.
-                        return unsafe { avx2::decode12(input, out, self.alphabet) };
+                        return unsafe { avx2::decode12(input, output, self.alphabet) };
                     }
                     16 if input[15] != b'=' => {
                         // SAFETY: AVX2 detected; input is one 16-byte block.
-                        return unsafe { avx2::decode16(input, out, self.alphabet) };
+                        return unsafe { avx2::decode16(input, output, self.alphabet) };
                     }
                     24 if input[22..24] == *b"==" => {
                         // SAFETY: AVX2 is available and trailing padding was checked.
-                        return unsafe { avx2::decode24(input, out, self.alphabet) };
+                        return unsafe { avx2::decode24(input, output, self.alphabet) };
                     }
                     32 if input[31] != b'=' => {
                         // SAFETY: AVX2 detected; input is one 32-byte block.
-                        return unsafe { avx2::decode32(input, out, self.alphabet) };
+                        return unsafe { avx2::decode32(input, output, self.alphabet) };
                     }
                     44 if input[43] == b'=' && input[42] != b'=' => {
                         // SAFETY: AVX2 is available and trailing padding was checked.
-                        return unsafe { avx2::decode44(input, out, self.alphabet) };
+                        return unsafe { avx2::decode44(input, output, self.alphabet) };
                     }
                     64 if input[63] != b'=' => {
                         // SAFETY: AVX2 detected; input is two 32-byte blocks.
-                        return unsafe { avx2::decode64(input, out, self.alphabet) };
+                        return unsafe { avx2::decode64(input, output, self.alphabet) };
                     }
                     88 if input[86..88] == *b"==" => {
                         // SAFETY: AVX2 is available and trailing padding was checked.
-                        return unsafe { avx2::decode88(input, out, self.alphabet) };
+                        return unsafe { avx2::decode88(input, output, self.alphabet) };
                     }
                     128 if input[127] != b'=' => {
                         // SAFETY: AVX2 detected; input is four 32-byte blocks.
-                        return unsafe { avx2::decode128(input, out, self.alphabet) };
+                        return unsafe { avx2::decode128(input, output, self.alphabet) };
                     }
                     172 if input[171] == b'=' && input[170] != b'=' => {
                         // SAFETY: AVX2 is available and trailing padding was checked.
-                        return unsafe { avx2::decode172(input, out, self.alphabet) };
+                        return unsafe { avx2::decode172(input, output, self.alphabet) };
                     }
                     n if n >= 512 && simd == X86Simd::Avx512Bw => {
-                        return self.decode_strict_avx512_bw_with(input, out, false);
+                        return self.decode_strict_avx512_bw_with(input, output, false);
                     }
-                    n if n.is_multiple_of(32) && input[n - 1] != b'=' => {
-                        let len = n / 4 * 3;
-                        if out.len() < len {
-                            return Err(Error::OutputTooSmall);
-                        }
-                        // SAFETY: AVX2 detected; input is a multiple of 32 bytes.
-                        return unsafe {
-                            avx2::decode_with(input, &mut out[..len], self.alphabet, false)
-                        }
-                        .map(|_| len)
-                        .map_err(|offset| self.simd_error(input, offset));
-                    }
-                    n if n >= 300
-                        && n % 128 == 44
-                        && input[n - 1] == b'='
-                        && input[n - 2] != b'=' =>
-                    {
-                        // SAFETY: AVX2 is available and trailing padding was checked.
-                        return unsafe {
-                            avx2::decode_hash4_tail44(input, out, self.alphabet, false)
+                    n if n >= 48 && n.is_multiple_of(4) => {
+                        let pad_mode = if input[n - 1] != b'=' {
+                            0
+                        } else if input[n - 2] != b'=' {
+                            1
+                        } else {
+                            2
                         };
-                    }
-                    n if n >= 216 && n % 128 == 88 && input[n - 2..] == *b"==" => {
-                        // SAFETY: AVX2 is available and trailing padding was checked.
+                        // SAFETY: AVX2 detected, `n >= 48`, `n % 4 == 0`, trailing `=` checked.
                         return unsafe {
-                            avx2::decode_hash4_tail88(input, out, self.alphabet, false)
+                            avx2::decode_any_full(input, output, self.alphabet, false, pad_mode)
                         };
                     }
                     n if n >= 32 => {
                         // Bypass `decode_uninit_with` so arbitrary non-pow2 lengths
                         // avoid repeating the whitespace/short dispatch checks.
-                        return self.decode_strict_avx2_with(input, out, false);
+                        return self.decode_strict_avx2_with(input, output, false);
                     }
                     _ => {}
                 }
             }
         }
-        self.decode_uninit_with(input, maybe_uninit_slice(output), false)
+        self.decode_uninit_with(input, output, false)
+    }
+
+    /// Decode into a raw caller-provided pointer while retaining 100% strict
+    /// RFC 4648 validation.
+    ///
+    /// Skips output-slice initialization and caller capacity checks. Returns the
+    /// exact number of decoded bytes written on success, or the exact [`Error`]
+    /// on malformed input (on error the buffer may contain partial output).
+    ///
+    /// # Safety
+    /// - When `input` is non-empty, `output` must be valid for writes of at least
+    ///   the decoded length — or `input.len() / 4 * 3 + 2` bytes when `input` is
+    ///   not pre-validated — because SIMD decoders validate concurrently while writing.
+    /// - The output memory range must not overlap `input`.
+    #[inline]
+    pub unsafe fn decode_unchecked(self, input: &[u8], output: *mut u8) -> Result<usize, Error> {
+        if input.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if self.padding && !self.ignore_whitespace && input.len() >= 12 {
+            let simd = x86_simd();
+            if simd >= X86Simd::Avx2 {
+                macro_rules! dispatch_dec_unchecked {
+                    ($out_len:expr, $f512:path, $f2:path) => {{
+                        let out = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                output.cast::<MaybeUninit<u8>>(),
+                                $out_len,
+                            )
+                        };
+                        return if simd >= X86Simd::Avx512Vbmi {
+                            unsafe { $f512(input, out, self.alphabet) }
+                        } else {
+                            unsafe { $f2(input, out, self.alphabet) }
+                        };
+                    }};
+                }
+                match input.len() {
+                    12 if input[11] == b'=' && input[10] != b'=' => {
+                        dispatch_dec_unchecked!(8, avx512::decode12, avx2::decode12);
+                    }
+                    16 if input[15] != b'=' => {
+                        dispatch_dec_unchecked!(12, avx512::decode16, avx2::decode16);
+                    }
+                    24 if input[22..24] == *b"==" => {
+                        dispatch_dec_unchecked!(16, avx512::decode24, avx2::decode24);
+                    }
+                    32 if input[31] != b'=' => {
+                        dispatch_dec_unchecked!(24, avx512::decode32, avx2::decode32);
+                    }
+                    44 if input[43] == b'=' && input[42] != b'=' => {
+                        dispatch_dec_unchecked!(32, avx512::decode44, avx2::decode44);
+                    }
+                    64 if input[63] != b'=' => {
+                        dispatch_dec_unchecked!(48, avx512::decode64, avx2::decode64);
+                    }
+                    88 if input[86..88] == *b"==" => {
+                        dispatch_dec_unchecked!(64, avx512::decode88, avx2::decode88);
+                    }
+                    128 if input[127] != b'=' => {
+                        dispatch_dec_unchecked!(96, avx512::decode128, avx2::decode128);
+                    }
+                    172 if input[171] == b'=' && input[170] != b'=' => {
+                        dispatch_dec_unchecked!(128, avx512::decode172, avx2::decode172);
+                    }
+                    n if n >= 64 && n.is_multiple_of(4) && simd >= X86Simd::Avx512Vbmi => {
+                        let pad_mode = if input[n - 1] != b'=' {
+                            0
+                        } else if input[n - 2] != b'=' {
+                            1
+                        } else {
+                            2
+                        };
+                        let out_len = n / 4 * 3 - pad_mode;
+                        let out = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                output.cast::<MaybeUninit<u8>>(),
+                                out_len,
+                            )
+                        };
+                        return unsafe {
+                            avx512::decode_vbmi_full(input, out, self.alphabet, false, pad_mode)
+                        };
+                    }
+                    n if n >= 48 && n.is_multiple_of(4) && (simd == X86Simd::Avx2 || n < 512) => {
+                        let pad_mode = if input[n - 1] != b'=' {
+                            0
+                        } else if input[n - 2] != b'=' {
+                            1
+                        } else {
+                            2
+                        };
+                        let out_len = n / 4 * 3 - pad_mode;
+                        let out = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                output.cast::<MaybeUninit<u8>>(),
+                                out_len,
+                            )
+                        };
+                        return unsafe {
+                            avx2::decode_any_full(input, out, self.alphabet, false, pad_mode)
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let exact_len = self.allocation_len(input)?;
+        if exact_len == 0 {
+            return Ok(0);
+        }
+        // SAFETY: `exact_len` is the exact decoded byte count; caller guarantees
+        // `output` is valid and non-overlapping for at least `exact_len` bytes.
+        let out =
+            unsafe { std::slice::from_raw_parts_mut(output.cast::<MaybeUninit<u8>>(), exact_len) };
+        self.decode_uninit_with(input, out, false)
+    }
+
+    /// Decode `len` bytes from raw pointer `src` into raw pointer `dst` with
+    /// full RFC 4648 validation.
+    ///
+    /// If `len == 0`, returns `Ok(0)` without dereferencing `src` or `dst`.
+    ///
+    /// # Safety
+    /// - When `len > 0`, `src` must be valid for reads of `len` bytes.
+    /// - When `len > 0`, `dst` must be valid for writes of at least the decoded
+    ///   length — or `len / 4 * 3 + 2` bytes when the input is not pre-validated —
+    ///   and must not overlap `src..src+len`.
+    #[inline]
+    pub unsafe fn decode_raw(
+        self,
+        src: *const u8,
+        len: usize,
+        dst: *mut u8,
+    ) -> Result<usize, Error> {
+        if len == 0 {
+            return Ok(0);
+        }
+        // SAFETY: caller guarantees `src` is valid for reads of `len` bytes.
+        let input = unsafe { std::slice::from_raw_parts(src, len) };
+        unsafe { self.decode_unchecked(input, dst) }
     }
 
     /// Decode for a one-shot consumer such as a file, socket or decompressor.
     ///
-    /// From 4 KiB upward this uses non-temporal stores on x86-64 AVX2 / AVX-512 when the
-    /// output is 16-byte aligned and whitespace-free, so the output is written
-    /// once without a read-for-ownership. Use [`Codec::decode`] instead when
-    /// the same output buffer is reused or immediately reread from cache.
+    /// From 4 KiB upward this uses non-temporal stores on x86-64 AVX2 and
+    /// AVX-512 VBMI for any output alignment (via Bézout modular peeling,
+    /// `gcd(3, 32) = gcd(3, 64) = 1`), and on AVX-512 BW when 16-byte aligned,
+    /// for whitespace-free input so the output is written once without a
+    /// read-for-ownership. Use [`Codec::decode`] instead when the same output
+    /// buffer is reused or immediately reread from cache.
     pub fn decode_streaming(self, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
         self.decode_uninit_with(input, maybe_uninit_slice(output), true)
     }
@@ -362,6 +499,7 @@ impl Codec {
         self.decode_uninit_with(input, output, false)
     }
 
+    #[inline(never)]
     pub(crate) fn decode_uninit_with(
         self,
         input: &[u8],
@@ -404,6 +542,24 @@ impl Codec {
                     172 if input[171] == b'=' && input[170] != b'=' => {
                         return unsafe { avx512::decode172(input, output, self.alphabet) };
                     }
+                    n if n >= 64 && n.is_multiple_of(4) => {
+                        let pad_mode = if input[n - 1] != b'=' {
+                            0
+                        } else if input[n - 2] != b'=' {
+                            1
+                        } else {
+                            2
+                        };
+                        return unsafe {
+                            avx512::decode_vbmi_full(
+                                input,
+                                output,
+                                self.alphabet,
+                                streaming,
+                                pad_mode,
+                            )
+                        };
+                    }
                     _ => {}
                 }
             } else {
@@ -428,25 +584,17 @@ impl Codec {
                         // SAFETY: AVX2 was detected above.
                         return unsafe { avx2::decode172(input, output, self.alphabet) };
                     }
-                    n if (simd == X86Simd::Avx2 || n < 512)
-                        && n >= 300
-                        && n % 128 == 44
-                        && input[n - 1] == b'='
-                        && input[n - 2] != b'=' =>
-                    {
-                        // SAFETY: AVX2 was detected above.
-                        return unsafe {
-                            avx2::decode_hash4_tail44(input, output, self.alphabet, streaming)
+                    n if (simd == X86Simd::Avx2 || n < 512) && n >= 48 && n.is_multiple_of(4) => {
+                        let pad_mode = if input[n - 1] != b'=' {
+                            0
+                        } else if input[n - 2] != b'=' {
+                            1
+                        } else {
+                            2
                         };
-                    }
-                    n if (simd == X86Simd::Avx2 || n < 512)
-                        && n >= 216
-                        && n % 128 == 88
-                        && input[n - 2..] == *b"==" =>
-                    {
-                        // SAFETY: AVX2 was detected above.
+                        // SAFETY: AVX2 detected, `n >= 48`, `n % 4 == 0`, trailing `=` checked.
                         return unsafe {
-                            avx2::decode_hash4_tail88(input, output, self.alphabet, streaming)
+                            avx2::decode_any_full(input, output, self.alphabet, streaming, pad_mode)
                         };
                     }
                     _ => {}
@@ -875,44 +1023,79 @@ impl Codec {
         if output.len() < len {
             return Err(Error::OutputTooSmall);
         }
-        // Rule 1: four lookups produce 24 bits; the three significant bytes
-        // are written big-endian. Validation is fused into this loop. A byte
-        // outside the alphabet produces 0xff, so one OR detects it; malformed
-        // input then takes the slow path to keep exact variants and offsets.
-        let mut at = 0;
-        let mut out = 0;
-        while at + 4 <= end {
-            let a = table[input[at] as usize];
-            let b = table[input[at + 1] as usize];
-            let c = table[input[at + 2] as usize];
-            let d = table[input[at + 3] as usize];
-            if (a | b | c | d) == 0xff {
-                return self.decode_short_slow(input, output);
+        // Pre-shifted 4×256 u32 LUT decode: 2× unrolled (8 chars -> 6 bytes)
+        // with zero shifts, zero bounds checks, and a single sign-bit test.
+        let shifts = match self.alphabet {
+            Alphabet::Standard => &STANDARD_DEC_SHIFT,
+            Alphabet::UrlSafe => &URL_DEC_SHIFT,
+        };
+        let src = input.as_ptr();
+        let dst = output.as_mut_ptr().cast::<u8>();
+        let mut at = 0usize;
+        let mut out = 0usize;
+        while at + 8 <= end && out + 7 <= len {
+            // SAFETY: `at + 8 <= end <= input.len()` and `out + 7 <= len <= output.len()`.
+            unsafe {
+                let w0 = *shifts.t0.get_unchecked(*src.add(at) as usize)
+                    | *shifts.t1.get_unchecked(*src.add(at + 1) as usize)
+                    | *shifts.t2.get_unchecked(*src.add(at + 2) as usize)
+                    | *shifts.t3.get_unchecked(*src.add(at + 3) as usize);
+                let w1 = *shifts.t0.get_unchecked(*src.add(at + 4) as usize)
+                    | *shifts.t1.get_unchecked(*src.add(at + 5) as usize)
+                    | *shifts.t2.get_unchecked(*src.add(at + 6) as usize)
+                    | *shifts.t3.get_unchecked(*src.add(at + 7) as usize);
+                if ((w0 | w1) as i32) < 0 {
+                    return self.decode_short_slow(input, output);
+                }
+                (dst.add(out) as *mut u32).write_unaligned(w0.to_le());
+                (dst.add(out + 3) as *mut u32).write_unaligned(w1.to_le());
             }
-            let (a, b, c, d) = (u32::from(a), u32::from(b), u32::from(c), u32::from(d));
-            let bits = a << 18 | b << 12 | c << 6 | d;
-            output[out].write((bits >> 16) as u8);
-            output[out + 1].write((bits >> 8) as u8);
-            output[out + 2].write(bits as u8);
+            at += 8;
+            out += 6;
+        }
+        while at + 4 <= end {
+            // SAFETY: `at + 4 <= end <= input.len()` and `out + 3 <= len <= output.len()`.
+            unsafe {
+                let w = *shifts.t0.get_unchecked(*src.add(at) as usize)
+                    | *shifts.t1.get_unchecked(*src.add(at + 1) as usize)
+                    | *shifts.t2.get_unchecked(*src.add(at + 2) as usize)
+                    | *shifts.t3.get_unchecked(*src.add(at + 3) as usize);
+                if (w as i32) < 0 {
+                    return self.decode_short_slow(input, output);
+                }
+                if out + 4 <= len {
+                    (dst.add(out) as *mut u32).write_unaligned(w.to_le());
+                } else {
+                    *dst.add(out) = w as u8;
+                    *dst.add(out + 1) = (w >> 8) as u8;
+                    *dst.add(out + 2) = (w >> 16) as u8;
+                }
+            }
             at += 4;
             out += 3;
         }
         if rem == 2 {
-            let a = table[input[at] as usize];
-            let b = table[input[at + 1] as usize];
-            if (a | b) == 0xff || b & 15 != 0 {
-                return self.decode_short_slow(input, output);
+            // SAFETY: `at + 2 == end <= input.len()` and `out < len <= output.len()`.
+            unsafe {
+                let a = *table.get_unchecked(*src.add(at) as usize);
+                let b = *table.get_unchecked(*src.add(at + 1) as usize);
+                if (a | b) == 0xff || b & 15 != 0 {
+                    return self.decode_short_slow(input, output);
+                }
+                *dst.add(out) = (a << 2) | (b >> 4);
             }
-            output[out].write((u32::from(a) << 2 | u32::from(b) >> 4) as u8);
         } else if rem == 3 {
-            let a = table[input[at] as usize];
-            let b = table[input[at + 1] as usize];
-            let c = table[input[at + 2] as usize];
-            if (a | b | c) == 0xff || c & 3 != 0 {
-                return self.decode_short_slow(input, output);
+            // SAFETY: `at + 3 == end <= input.len()` and `out + 2 == len <= output.len()`.
+            unsafe {
+                let a = *table.get_unchecked(*src.add(at) as usize);
+                let b = *table.get_unchecked(*src.add(at + 1) as usize);
+                let c = *table.get_unchecked(*src.add(at + 2) as usize);
+                if (a | b | c) == 0xff || c & 3 != 0 {
+                    return self.decode_short_slow(input, output);
+                }
+                *dst.add(out) = (a << 2) | (b >> 4);
+                *dst.add(out + 1) = (b << 4) | (c >> 2);
             }
-            output[out].write((u32::from(a) << 2 | u32::from(b) >> 4) as u8);
-            output[out + 1].write((u32::from(b) << 4 | u32::from(c) >> 2) as u8);
         }
         Ok(len)
     }

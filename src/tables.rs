@@ -37,3 +37,37 @@ const fn encode_pair_table(alphabet: &[u8; 64]) -> [u16; 4096] {
 
 pub(crate) static STANDARD_PAIRS: [u16; 4096] = encode_pair_table(STANDARD_ALPHABET);
 pub(crate) static URL_PAIRS: [u16; 4096] = encode_pair_table(URL_ALPHABET);
+
+/// Pre-shifted 4×256 `u32` decode tables (Galbreath / Lemire).
+///
+/// For any valid 4-byte quartet `(c0, c1, c2, c3)`:
+/// `w = t0[c0] | t1[c1] | t2[c2] | t3[c3]` has bit 31 clear and its low three
+/// little-endian bytes are the exact decoded triplet `[b0, b1, b2]`. Any
+/// non-alphabet byte sets bit 31 (`0x8000_0000`), so `(w as i32) < 0` detects
+/// errors in one test with zero shifts in the hot scalar loop.
+pub(crate) struct DecodeShiftTables {
+    pub(crate) t0: [u32; 256],
+    pub(crate) t1: [u32; 256],
+    pub(crate) t2: [u32; 256],
+    pub(crate) t3: [u32; 256],
+}
+
+const fn make_shift_tables(alphabet: &[u8; 64]) -> DecodeShiftTables {
+    let mut t0 = [0x8000_0000u32; 256];
+    let mut t1 = [0x8000_0000u32; 256];
+    let mut t2 = [0x8000_0000u32; 256];
+    let mut t3 = [0x8000_0000u32; 256];
+    let mut i = 0u32;
+    while i < 64 {
+        let idx = alphabet[i as usize] as usize;
+        t0[idx] = i << 2;
+        t1[idx] = (i >> 4) | ((i & 0x0f) << 12);
+        t2[idx] = ((i >> 2) << 8) | ((i & 0x03) << 22);
+        t3[idx] = i << 16;
+        i += 1;
+    }
+    DecodeShiftTables { t0, t1, t2, t3 }
+}
+
+pub(crate) static STANDARD_DEC_SHIFT: DecodeShiftTables = make_shift_tables(STANDARD_ALPHABET);
+pub(crate) static URL_DEC_SHIFT: DecodeShiftTables = make_shift_tables(URL_ALPHABET);

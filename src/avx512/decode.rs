@@ -10,6 +10,8 @@ use super::decode_vbmi_asm::{
     yolow64_validate_vbmi4,
 };
 use crate::Alphabet;
+use crate::tables::STANDARD_DEC_SHIFT;
+use crate::tables::URL_DEC_SHIFT;
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
@@ -119,6 +121,169 @@ unsafe fn vbmi_decode_vec(
     (packed, bad)
 }
 
+/// Unified AVX-512 VBMI decoder handling unpadded (`pad_mode == 0`),
+/// single-`=` (`pad_mode == 1`), and double-`==` (`pad_mode == 2`) inputs
+/// (`len >= 64`, `len % 4 == 0`) in a single assembly pass with zero spill.
+///
+/// For streaming / LLC-exceeding buffers (`>= 4 KiB`), uses Bézout's identity
+/// (`gcd(3, 64) = 1`, `3^-1 ≡ 43 (mod 64)`) to peel `0..=63` quartets so *any*
+/// output pointer alignment enters the 64-byte `vmovntdq %zmm` streaming loop.
+///
+/// # Safety
+/// AVX-512F, AVX-512BW, AVX-512VL, and AVX-512VBMI must be available.
+/// `input.len()` must be a multiple of 4 and `>= 64`, and trailing padding
+/// bytes must match `pad_mode`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+pub(crate) unsafe fn decode_vbmi_full(
+    input: &[u8],
+    output: &mut [MaybeUninit<u8>],
+    alphabet: Alphabet,
+    streaming: bool,
+    pad_mode: usize,
+) -> Result<usize, crate::Error> {
+    debug_assert!(input.len() >= 64 && input.len().is_multiple_of(4) && pad_mode <= 2);
+    let out_len = input.len() / 4 * 3 - pad_mode;
+    if output.len() < out_len {
+        return Err(crate::Error::OutputTooSmall);
+    }
+    let params = match alphabet {
+        Alphabet::Standard => &STD_VBMI_DEC_PARAMS,
+        Alphabet::UrlSafe => &URL_VBMI_DEC_PARAMS,
+    };
+    let full_prefix = if pad_mode == 0 {
+        input.len()
+    } else {
+        input.len() - 4
+    };
+    let use_nt = full_prefix >= 4096 && (streaming || out_len >= crate::cpu::stream_floor());
+    if use_nt {
+        return unsafe {
+            decode_vbmi_nt64_bezout(input, output, out_len, alphabet, params, pad_mode)
+        };
+    }
+
+    let status = unsafe {
+        yolow64_decode_vbmi_any(
+            input.as_ptr(),
+            output.as_mut_ptr().cast(),
+            input.len(),
+            params,
+            pad_mode,
+        )
+    };
+    if status == usize::MAX {
+        return Ok(out_len);
+    }
+    if status == usize::MAX - 2 {
+        return Err(crate::Error::InvalidPadding);
+    }
+    let valid_end = input.len() - pad_mode;
+    Err(short_error(
+        input,
+        first_invalid(&input[..valid_end], alphabet),
+    ))
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+unsafe fn decode_vbmi_nt64_bezout(
+    input: &[u8],
+    output: &mut [MaybeUninit<u8>],
+    out_len: usize,
+    alphabet: Alphabet,
+    params: &super::decode_vbmi_asm::DecodeVbmiParams,
+    pad_mode: usize,
+) -> Result<usize, crate::Error> {
+    let src = input.as_ptr();
+    let dst = output.as_mut_ptr().cast::<u8>();
+    // Bézout peel: gcd(3, 64) = 1 with 3 * 43 = 129 ≡ 1 (mod 64).
+    // Peeling `q = ((-dst) mod 64) * 43 mod 64` quartets (<= 252 in -> <= 189 out)
+    // advances `dst` to a strict 64-byte boundary for EVERY output address.
+    let r = (64 - (dst as usize & 63)) & 63;
+    let peel_q = (r * 43) & 63;
+    let peel_in = peel_q * 4;
+    let peel_out = peel_q * 3;
+    if peel_q != 0 {
+        if peel_in >= 64 {
+            let status = unsafe { yolow64_decode_vbmi_any(src, dst, peel_in, params, 0) };
+            if status != usize::MAX {
+                return Err(short_error(
+                    input,
+                    first_invalid(&input[..peel_in], alphabet),
+                ));
+            }
+        } else {
+            let shifts = match alphabet {
+                Alphabet::Standard => &STANDARD_DEC_SHIFT,
+                Alphabet::UrlSafe => &URL_DEC_SHIFT,
+            };
+            for q in 0..peel_q {
+                let p = q * 4;
+                let o = q * 3;
+                // SAFETY: `peel_in < 64 < 4096 <= full_prefix` and `peel_out < 48 < out_len`.
+                unsafe {
+                    let w = *shifts.t0.get_unchecked(*src.add(p) as usize)
+                        | *shifts.t1.get_unchecked(*src.add(p + 1) as usize)
+                        | *shifts.t2.get_unchecked(*src.add(p + 2) as usize)
+                        | *shifts.t3.get_unchecked(*src.add(p + 3) as usize);
+                    if (w as i32) < 0 {
+                        return Err(short_error(
+                            input,
+                            first_invalid(&input[..peel_in], alphabet),
+                        ));
+                    }
+                    *dst.add(o) = w as u8;
+                    *dst.add(o + 1) = (w >> 8) as u8;
+                    *dst.add(o + 2) = (w >> 16) as u8;
+                }
+            }
+        }
+    }
+
+    let full_prefix = if pad_mode == 0 {
+        input.len()
+    } else {
+        input.len() - 4
+    };
+    let groups = (full_prefix - peel_in) / 256;
+    let nt_in = groups * 256;
+    debug_assert_eq!((dst as usize + peel_out) & 63, 0);
+    let status =
+        unsafe { yolow64_decode_vbmi4_nt(src.add(peel_in), dst.add(peel_out), groups, params) };
+    if status != usize::MAX {
+        let offset = peel_in + first_invalid(&input[peel_in..peel_in + nt_in], alphabet);
+        return Err(short_error(input, offset));
+    }
+
+    let tail_start = peel_in + nt_in;
+    if tail_start == input.len() {
+        return Ok(out_len);
+    }
+    let start = if input.len() - tail_start >= 64 {
+        tail_start
+    } else {
+        input.len() - 64
+    };
+    // SAFETY: `yolow64_decode_vbmi4_nt` issued `sfence`, so temporal overlap is coherent.
+    let status = unsafe {
+        yolow64_decode_vbmi_any(
+            src.add(start),
+            dst.add(start / 4 * 3),
+            input.len() - start,
+            params,
+            pad_mode,
+        )
+    };
+    if status == usize::MAX {
+        return Ok(out_len);
+    }
+    if status == usize::MAX - 2 {
+        return Err(crate::Error::InvalidPadding);
+    }
+    let valid_end = input.len() - pad_mode;
+    let offset = start + first_invalid(&input[start..valid_end], alphabet);
+    Err(short_error(input, offset))
+}
+
 /// Decode a whitespace-free prefix whose length is a multiple of four and at
 /// least 64 using AVX-512 VBMI. Zero trailing output spill.
 ///
@@ -133,60 +298,11 @@ pub(crate) unsafe fn decode_vbmi_any_with(
     alphabet: Alphabet,
     streaming: bool,
 ) -> Result<usize, usize> {
-    debug_assert!(input.len() >= 64 && input.len().is_multiple_of(4));
-    let params = match alphabet {
-        Alphabet::Standard => &STD_VBMI_DEC_PARAMS,
-        Alphabet::UrlSafe => &URL_VBMI_DEC_PARAMS,
-    };
-    let groups = input.len() / 256;
-    let head_out = groups * 192;
-    let use_nt = groups >= 16
-        && (output.as_mut_ptr() as usize).is_multiple_of(16)
-        && (streaming || head_out >= crate::cpu::stream_floor());
-    if use_nt {
-        let head_in = groups * 256;
-        let status = unsafe {
-            yolow64_decode_vbmi4_nt(input.as_ptr(), output.as_mut_ptr().cast(), groups, params)
-        };
-        if status != usize::MAX {
-            return Err(first_invalid(&input[..head_in], alphabet));
-        }
-        if head_in == input.len() {
-            return Ok(head_out);
-        }
-        // Handle `< 256` byte remainder via cached single-call VBMI asm.
-        // If remainder < 64, overlap the last 64 bytes of `input` (safe since len >= 4096).
-        let rem_start = if input.len() - head_in >= 64 {
-            head_in
-        } else {
-            input.len() - 64
-        };
-        let status = unsafe {
-            yolow64_decode_vbmi_any(
-                input.as_ptr().add(rem_start),
-                output.as_mut_ptr().add(rem_start / 4 * 3).cast(),
-                input.len() - rem_start,
-                params,
-            )
-        };
-        if status != usize::MAX {
-            return Err(rem_start + first_invalid(&input[rem_start..], alphabet));
-        }
-        return Ok(input.len() / 4 * 3);
+    match unsafe { decode_vbmi_full(input, output, alphabet, streaming, 0) } {
+        Ok(n) => Ok(n),
+        Err(crate::Error::InvalidByte { offset, .. }) => Err(offset),
+        Err(_) => Err(first_invalid(input, alphabet)),
     }
-
-    let status = unsafe {
-        yolow64_decode_vbmi_any(
-            input.as_ptr(),
-            output.as_mut_ptr().cast(),
-            input.len(),
-            params,
-        )
-    };
-    if status != usize::MAX {
-        return Err(first_invalid(input, alphabet));
-    }
-    Ok(input.len() / 4 * 3)
 }
 
 /// Validate a complete-64-byte-block prefix using AVX-512 VBMI.

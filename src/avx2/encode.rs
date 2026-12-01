@@ -4,6 +4,7 @@ use super::encode_asm::{
     STD_ENC_PARAMS, URL_ENC_PARAMS, yolow64_encode_avx2, yolow64_encode_avx2_nt,
 };
 use crate::Alphabet;
+use crate::tables::{STANDARD_PAIRS, URL_PAIRS};
 use std::arch::asm;
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
@@ -34,11 +35,15 @@ pub(crate) unsafe fn encode_fast_asm(
     }
 }
 
-/// Fast hand-scheduled AVX2 assembly streaming encoder (`input.len() >= 24`,
-/// 16-byte aligned `output`).
+/// Fast hand-scheduled AVX2 assembly streaming encoder using 32-byte
+/// `vmovntdq %ymm` stores.
+///
+/// Because `gcd(4, 32) = 4`, any 4-byte-aligned output pointer (`dst % 4 == 0`)
+/// is aligned to a 32-byte boundary by peeling `0..=7` three-byte groups
+/// (`<= 21` input bytes) before entering the 32-byte software-pipelined NT loop.
 ///
 /// # Safety
-/// AVX2 must be available, `input.len() >= 24`, `output` must be 16-byte
+/// AVX2 must be available, `input.len() >= 48`, `output` must be 4-byte
 /// aligned and hold `input.len() / 3 * 4` bytes.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn encode_fast_asm_nt(
@@ -46,24 +51,55 @@ pub(crate) unsafe fn encode_fast_asm_nt(
     output: &mut [MaybeUninit<u8>],
     alphabet: Alphabet,
 ) -> usize {
-    debug_assert!(input.len() >= 24);
-    debug_assert_eq!(output.as_mut_ptr() as usize % 16, 0);
+    debug_assert!(input.len() >= 48);
+    let dst_ptr = output.as_mut_ptr().cast::<u8>();
+    let dst_addr = dst_ptr as usize;
+    debug_assert_eq!(dst_addr % 4, 0);
+
+    let align_bytes = (32 - (dst_addr & 31)) & 31;
+    let peel_groups = align_bytes >> 2;
+    let peel_in = peel_groups * 3;
+    if peel_groups != 0 {
+        let pairs = match alphabet {
+            Alphabet::Standard => &STANDARD_PAIRS,
+            Alphabet::UrlSafe => &URL_PAIRS,
+        };
+        let src = input.as_ptr();
+        for i in 0..peel_groups {
+            // SAFETY: `peel_groups <= 7`, `input.len() >= 48 > 21`, and
+            // `output` holds `input.len() / 3 * 4 >= 64 > 28` bytes.
+            unsafe {
+                let p = src.add(i * 3);
+                let a = *p as usize;
+                let b = *p.add(1) as usize;
+                let c = *p.add(2) as usize;
+                let first = *pairs.get_unchecked((a << 4) | (b >> 4));
+                let second = *pairs.get_unchecked(((b & 15) << 8) | c);
+                let word = (first as u32) | ((second as u32) << 16);
+                (dst_ptr.add(i * 4) as *mut u32).write_unaligned(word);
+            }
+        }
+    }
+
     let params = match alphabet {
         Alphabet::Standard => &STD_ENC_PARAMS,
         Alphabet::UrlSafe => &URL_ENC_PARAMS,
     };
-    unsafe {
+    // SAFETY: `dst_ptr.add(align_bytes)` is 32-byte aligned, `input.len() - peel_in >= 27 >= 24`,
+    // and the remaining output holds all complete 3-byte groups.
+    let consumed = unsafe {
         yolow64_encode_avx2_nt(
-            input.as_ptr(),
-            output.as_mut_ptr().cast(),
-            input.len(),
+            input.as_ptr().add(peel_in),
+            dst_ptr.add(align_bytes),
+            input.len() - peel_in,
             params,
         )
-    }
+    };
+    peel_in + consumed
 }
 
-/// LLVM 22 lowered the `_mm256_mulhi_epu16` intrinsic on this target into
-/// widening, packing and lane permutation. The instruction exists, so pin it.
+/// Pin `vpmulhuw` directly so LLVM cannot lower `_mm256_mulhi_epu16` with
+/// constant operands into widening/shift sequences.
 ///
 /// # Safety
 /// AVX2 must be available.
@@ -71,10 +107,7 @@ pub(crate) unsafe fn encode_fast_asm_nt(
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn mulhi_epu16(a: __m256i, b: __m256i) -> __m256i {
     let out: __m256i;
-    // SAFETY: the caller guarantees AVX2; this instruction has no memory
-    // operands, reads only the two input registers and writes one register.
-    // Rust's inline assembly defaults to Intel syntax: the destination comes
-    // first. Tie it to the first input so it cannot be mistaken for a source.
+    // SAFETY: the caller guarantees AVX2; pure register-to-register instruction.
     unsafe {
         asm!(
             "vpmulhuw {a}, {b}, {a}",
@@ -86,23 +119,65 @@ pub(crate) unsafe fn mulhi_epu16(a: __m256i, b: __m256i) -> __m256i {
     out
 }
 
-/// Encode one 12-byte chunk into exactly 16 characters using SSSE3/AVX2.
-/// The caller supplies a zero-padded 16-byte staging buffer.
+/// Pin `vpmullw` directly so LLVM cannot replace `_mm256_mullo_epi16` with
+/// shifts without requiring `std::hint::black_box` barriers.
 ///
 /// # Safety
 /// AVX2 must be available.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn encode_12_bytes(chunk: &[u8; 12], alphabet: Alphabet) -> __m128i {
+unsafe fn mullo_epi16(a: __m256i, b: __m256i) -> __m256i {
+    let out: __m256i;
+    // SAFETY: the caller guarantees AVX2; pure register-to-register instruction.
+    unsafe {
+        asm!(
+            "vpmullw {a}, {b}, {a}",
+            a = inout(ymm_reg) a => out,
+            b = in(ymm_reg) b,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
+    out
+}
+
+/// Pin 128-bit `vpmulhuw` for XMM short kernels.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn mulhi_epu16_128(a: __m128i, b: __m128i) -> __m128i {
+    let out: __m128i;
+    unsafe {
+        asm!(
+            "vpmulhuw {a}, {b}, {a}",
+            a = inout(xmm_reg) a => out,
+            b = in(xmm_reg) b,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
+    out
+}
+
+/// Pin 128-bit `vpmullw` for XMM short kernels.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn mullo_epi16_128(a: __m128i, b: __m128i) -> __m128i {
+    let out: __m128i;
+    unsafe {
+        asm!(
+            "vpmullw {a}, {b}, {a}",
+            a = inout(xmm_reg) a => out,
+            b = in(xmm_reg) b,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
+    out
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_12_xmm(bytes: __m128i, alphabet: Alphabet) -> __m128i {
     let (s62, s63) = match alphabet {
         Alphabet::Standard => (-19i8, -16i8),
         Alphabet::UrlSafe => (-17i8, 32i8),
-    };
-    // SAFETY: `chunk` is exactly 12 bytes; loads 0..8 and 8..12 without stack copy.
-    let bytes = unsafe {
-        let lo = _mm_loadl_epi64(chunk.as_ptr().cast());
-        let hi32 = (chunk.as_ptr().add(8) as *const i32).read_unaligned();
-        _mm_insert_epi32::<2>(lo, hi32)
     };
     let vh = _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
     let mask_high = _mm_set1_epi32(0x0fc0fc00);
@@ -111,8 +186,8 @@ unsafe fn encode_12_bytes(chunk: &[u8; 12], alphabet: Alphabet) -> __m128i {
         65, 71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, s62, s63, 0, 0,
     );
     let x = _mm_shuffle_epi8(bytes, vh);
-    let high = _mm_mulhi_epu16(_mm_and_si128(x, mask_high), _mm_set1_epi32(0x04000040));
-    let low = _mm_mullo_epi16(_mm_and_si128(x, mask_low), _mm_set1_epi32(0x01000010));
+    let high = unsafe { mulhi_epu16_128(_mm_and_si128(x, mask_high), _mm_set1_epi32(0x04000040)) };
+    let low = unsafe { mullo_epi16_128(_mm_and_si128(x, mask_low), _mm_set1_epi32(0x01000010)) };
     let values = _mm_or_si128(high, low);
     let class = _mm_sub_epi8(
         _mm_subs_epu8(values, _mm_set1_epi8(51)),
@@ -121,7 +196,7 @@ unsafe fn encode_12_bytes(chunk: &[u8; 12], alphabet: Alphabet) -> __m128i {
     _mm_add_epi8(values, _mm_shuffle_epi8(offsets, class))
 }
 
-/// Encode the first 12 bytes into 16 characters.
+/// Encode the first 12 bytes into 16 characters using pure 128-bit XMM (no `vzeroupper`).
 ///
 /// # Safety
 /// AVX2 must be available, `input.len() >= 12`, and `output` must hold 16 bytes.
@@ -132,8 +207,15 @@ pub(crate) unsafe fn encode_12(
     alphabet: Alphabet,
 ) -> usize {
     debug_assert!(input.len() >= 12);
-    let chunk: &[u8; 12] = input[..12].try_into().unwrap();
-    let result = unsafe { encode_12_bytes(chunk, alphabet) };
+    debug_assert!(output.len() >= 16);
+    let src = input.as_ptr();
+    // SAFETY: caller guarantees `input.len() >= 12`.
+    let bytes = unsafe {
+        let lo = _mm_loadl_epi64(src.cast());
+        let hi32 = (src.add(8) as *const i32).read_unaligned();
+        _mm_insert_epi32::<2>(lo, hi32)
+    };
+    let result = unsafe { encode_12_xmm(bytes, alphabet) };
     // SAFETY: the caller guarantees 16 output bytes.
     unsafe { _mm_storeu_si128(output.as_mut_ptr().cast(), result) };
     16
@@ -146,8 +228,8 @@ pub(crate) unsafe fn encode_12(
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn convert_24(bytes: __m256i, alphabet: Alphabet) -> __m256i {
-    let mul_high = std::hint::black_box(_mm256_set1_epi32(0x04000040));
-    let mul_low = std::hint::black_box(_mm256_set1_epi32(0x01000010));
+    let mul_high = _mm256_set1_epi32(0x04000040);
+    let mul_low = _mm256_set1_epi32(0x01000010);
     let (s62, s63) = match alphabet {
         Alphabet::Standard => (-19, -16),
         Alphabet::UrlSafe => (-17, 32),
@@ -168,7 +250,7 @@ unsafe fn convert_24(bytes: __m256i, alphabet: Alphabet) -> __m256i {
     let x = _mm256_shuffle_epi8(bytes, shuffle);
     // SAFETY: AVX2 is available.
     let high = unsafe { mulhi_epu16(_mm256_and_si256(x, mask_high), mul_high) };
-    let low = _mm256_mullo_epi16(_mm256_and_si256(x, mask_low), mul_low);
+    let low = unsafe { mullo_epi16(_mm256_and_si256(x, mask_low), mul_low) };
     let values = _mm256_or_si256(high, low);
     let class = _mm256_sub_epi8(
         _mm256_subs_epu8(values, fifty_one),
@@ -177,7 +259,8 @@ unsafe fn convert_24(bytes: __m256i, alphabet: Alphabet) -> __m256i {
     _mm256_add_epi8(values, _mm256_shuffle_epi8(offsets, class))
 }
 
-/// Encode exactly 8 bytes into 12 padded characters.
+/// Encode exactly 8 bytes into 12 padded characters using pure 128-bit XMM
+/// (no YMM registers, no `vzeroupper`, no overlapping byte store).
 ///
 /// # Safety
 /// AVX2 must be available and `output` must hold 12 bytes. The caller must
@@ -190,17 +273,16 @@ pub(crate) unsafe fn encode_8(
 ) -> usize {
     debug_assert_eq!(input.len(), 8);
     debug_assert!(output.len() >= 12);
-    let lo = unsafe { _mm_loadl_epi64(input.as_ptr().cast()) };
-    let bytes = _mm256_set_m128i(_mm_setzero_si128(), lo);
-    let result = unsafe { convert_24(bytes, alphabet) };
-    let first = _mm256_castsi256_si128(result);
-    let tail = _mm_srli_si128::<8>(first);
+    // `_mm_loadl_epi64` loads bytes 0..8 and hardware-zeroes bytes 8..15.
+    let bytes = unsafe { _mm_loadl_epi64(input.as_ptr().cast()) };
+    let res = unsafe { encode_12_xmm(bytes, alphabet) };
+    let hi32 = ((_mm_extract_epi32::<2>(res) as u32) & 0x00ff_ffff) | ((b'=' as u32) << 24);
+    let dst = output.as_mut_ptr();
     // SAFETY: the caller guarantees 12 output bytes.
     unsafe {
-        _mm_storel_epi64(output.as_mut_ptr().cast(), first);
-        _mm_storeu_si32(output.as_mut_ptr().add(8).cast(), tail);
+        _mm_storel_epi64(dst.cast(), res);
+        (dst.add(8) as *mut u32).write_unaligned(hi32);
     }
-    output[11].write(b'=');
     12
 }
 
@@ -225,13 +307,14 @@ pub(crate) unsafe fn encode_16(
     let result = unsafe { convert_24(bytes, alphabet) };
     let first = _mm256_castsi256_si128(result);
     let second = _mm256_extracti128_si256::<1>(result);
+    let tail64 =
+        ((_mm_cvtsi128_si64(second) as u64) & 0x0000_ffff_ffff_ffff) | 0x3d3d_0000_0000_0000;
+    let dst = output.as_mut_ptr();
     // SAFETY: the caller guarantees 24 output bytes.
     unsafe {
-        _mm_storeu_si128(output.as_mut_ptr().cast(), first);
-        _mm_storel_epi64(output.as_mut_ptr().add(16).cast(), second);
+        _mm_storeu_si128(dst.cast(), first);
+        (dst.add(16) as *mut u64).write_unaligned(tail64);
     }
-    output[22].write(b'=');
-    output[23].write(b'=');
     24
 }
 
@@ -266,8 +349,8 @@ pub(crate) unsafe fn encode_48(
 ) -> usize {
     debug_assert_eq!(input.len(), 48);
     debug_assert!(output.len() >= 64);
-    let mul_high = std::hint::black_box(_mm256_set1_epi32(0x04000040));
-    let mul_low = std::hint::black_box(_mm256_set1_epi32(0x01000010));
+    let mul_high = _mm256_set1_epi32(0x04000040);
+    let mul_low = _mm256_set1_epi32(0x01000010);
     let (s62, s63) = match alphabet {
         Alphabet::Standard => (-19, -16),
         Alphabet::UrlSafe => (-17, 32),
@@ -288,7 +371,7 @@ pub(crate) unsafe fn encode_48(
         ($bytes:expr) => {{
             let x = _mm256_shuffle_epi8($bytes, unshifted);
             let high = unsafe { mulhi_epu16(_mm256_and_si256(x, mask_high), mul_high) };
-            let low = _mm256_mullo_epi16(_mm256_and_si256(x, mask_low), mul_low);
+            let low = unsafe { mullo_epi16(_mm256_and_si256(x, mask_low), mul_low) };
             let values = _mm256_or_si256(high, low);
             let class = _mm256_sub_epi8(
                 _mm256_subs_epu8(values, fifty_one),
@@ -332,8 +415,8 @@ pub(crate) unsafe fn encode_96(
 ) -> usize {
     debug_assert_eq!(input.len(), 96);
     debug_assert!(output.len() >= 128);
-    let mul_high = std::hint::black_box(_mm256_set1_epi32(0x04000040));
-    let mul_low = std::hint::black_box(_mm256_set1_epi32(0x01000010));
+    let mul_high = _mm256_set1_epi32(0x04000040);
+    let mul_low = _mm256_set1_epi32(0x01000010);
     let (s62, s63) = match alphabet {
         Alphabet::Standard => (-19, -16),
         Alphabet::UrlSafe => (-17, 32),
@@ -358,7 +441,7 @@ pub(crate) unsafe fn encode_96(
         ($bytes:expr, $shuf:expr) => {{
             let x = _mm256_shuffle_epi8($bytes, $shuf);
             let high = unsafe { mulhi_epu16(_mm256_and_si256(x, mask_high), mul_high) };
-            let low = _mm256_mullo_epi16(_mm256_and_si256(x, mask_low), mul_low);
+            let low = unsafe { mullo_epi16(_mm256_and_si256(x, mask_low), mul_low) };
             let values = _mm256_or_si256(high, low);
             let class = _mm256_sub_epi8(
                 _mm256_subs_epu8(values, fifty_one),
@@ -396,7 +479,8 @@ pub(crate) unsafe fn encode_96(
     128
 }
 
-/// Encode exactly 32 bytes into 44 padded characters.
+/// Encode exactly 32 bytes into 44 padded characters in one pass, sharing one
+/// set of constants between the 24-byte YMM head and 8-byte XMM tail.
 ///
 /// # Safety
 /// AVX2 must be available and `output` must hold 44 bytes. The caller must
@@ -409,22 +493,73 @@ pub(crate) unsafe fn encode_32(
 ) -> usize {
     debug_assert_eq!(input.len(), 32);
     debug_assert!(output.len() >= 44);
-    let lo = unsafe { _mm_loadu_si128(input.as_ptr().cast()) };
-    let hi = unsafe { _mm_loadu_si128(input.as_ptr().add(8).cast()) };
-    let first = unsafe { convert_24(_mm256_set_m128i(hi, lo), alphabet) };
-    // SAFETY: the caller guarantees 44 output bytes.
-    unsafe { _mm256_storeu_si256(output.as_mut_ptr().cast(), first) };
+    let mul_high = _mm256_set1_epi32(0x04000040);
+    let mul_low = _mm256_set1_epi32(0x01000010);
+    let (s62, s63) = match alphabet {
+        Alphabet::Standard => (-19, -16),
+        Alphabet::UrlSafe => (-17, 32),
+    };
+    let offsets = _mm256_setr_epi8(
+        65, 71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, s62, s63, 0, 0, 65, 71, -4, -4, -4, -4, -4,
+        -4, -4, -4, -4, -4, s62, s63, 0, 0,
+    );
+    let unshifted = _mm256_setr_epi8(
+        1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10, 5, 4, 6, 5, 8, 7, 9, 8, 11, 10, 12, 11,
+        14, 13, 15, 14,
+    );
+    let mask_high = _mm256_set1_epi32(0x0fc0fc00);
+    let mask_low = _mm256_set1_epi32(0x003f_03f0);
+    let fifty_one = _mm256_set1_epi8(51);
+    let twenty_five = _mm256_set1_epi8(25);
 
-    let tail_in = unsafe { _mm_loadl_epi64(input.as_ptr().add(24).cast()) };
-    let tail_vec = unsafe { convert_24(_mm256_set_m128i(_mm_setzero_si128(), tail_in), alphabet) };
-    let tail_first = _mm256_castsi256_si128(tail_vec);
-    let tail_last = _mm_srli_si128::<8>(tail_first);
-    // SAFETY: output[32..44] is within the promised 44 bytes.
+    let src = input.as_ptr();
+    let dst = output.as_mut_ptr();
+    let b0 = unsafe {
+        _mm256_set_m128i(
+            _mm_loadu_si128(src.add(8).cast()),
+            _mm_loadu_si128(src.cast()),
+        )
+    };
+    let tail_in = unsafe { _mm_loadl_epi64(src.add(24).cast()) };
+
+    let x0 = _mm256_shuffle_epi8(b0, unshifted);
+    let h0 = unsafe { mulhi_epu16(_mm256_and_si256(x0, mask_high), mul_high) };
+    let l0 = unsafe { mullo_epi16(_mm256_and_si256(x0, mask_low), mul_low) };
+    let v0 = _mm256_or_si256(h0, l0);
+    let c0 = _mm256_sub_epi8(
+        _mm256_subs_epu8(v0, fifty_one),
+        _mm256_cmpgt_epi8(v0, twenty_five),
+    );
+    let r0 = _mm256_add_epi8(v0, _mm256_shuffle_epi8(offsets, c0));
+
+    // Reuse the low 128-bit lane of every constant for the 8-byte tail (zero extra loads).
+    let xt = _mm_shuffle_epi8(tail_in, _mm256_castsi256_si128(unshifted));
+    let ht = unsafe {
+        mulhi_epu16_128(
+            _mm_and_si128(xt, _mm256_castsi256_si128(mask_high)),
+            _mm256_castsi256_si128(mul_high),
+        )
+    };
+    let lt = unsafe {
+        mullo_epi16_128(
+            _mm_and_si128(xt, _mm256_castsi256_si128(mask_low)),
+            _mm256_castsi256_si128(mul_low),
+        )
+    };
+    let vt = _mm_or_si128(ht, lt);
+    let ct = _mm_sub_epi8(
+        _mm_subs_epu8(vt, _mm256_castsi256_si128(fifty_one)),
+        _mm_cmpgt_epi8(vt, _mm256_castsi256_si128(twenty_five)),
+    );
+    let rt = _mm_add_epi8(vt, _mm_shuffle_epi8(_mm256_castsi256_si128(offsets), ct));
+    let hi32 = ((_mm_extract_epi32::<2>(rt) as u32) & 0x00ff_ffff) | ((b'=' as u32) << 24);
+
+    // SAFETY: the caller guarantees 44 output bytes.
     unsafe {
-        _mm_storel_epi64(output.as_mut_ptr().add(32).cast(), tail_first);
-        _mm_storeu_si32(output.as_mut_ptr().add(40).cast(), tail_last);
+        _mm256_storeu_si256(dst.cast(), r0);
+        _mm_storel_epi64(dst.add(32).cast(), rt);
+        (dst.add(40) as *mut u32).write_unaligned(hi32);
     }
-    output[43].write(b'=');
     44
 }
 
@@ -441,8 +576,8 @@ pub(crate) unsafe fn encode_64(
 ) -> usize {
     debug_assert_eq!(input.len(), 64);
     debug_assert!(output.len() >= 88);
-    let mul_high = std::hint::black_box(_mm256_set1_epi32(0x04000040));
-    let mul_low = std::hint::black_box(_mm256_set1_epi32(0x01000010));
+    let mul_high = _mm256_set1_epi32(0x04000040);
+    let mul_low = _mm256_set1_epi32(0x01000010);
     let (s62, s63) = match alphabet {
         Alphabet::Standard => (-19, -16),
         Alphabet::UrlSafe => (-17, 32),
@@ -467,7 +602,7 @@ pub(crate) unsafe fn encode_64(
         ($bytes:expr, $shuf:expr) => {{
             let x = _mm256_shuffle_epi8($bytes, $shuf);
             let high = unsafe { mulhi_epu16(_mm256_and_si256(x, mask_high), mul_high) };
-            let low = _mm256_mullo_epi16(_mm256_and_si256(x, mask_low), mul_low);
+            let low = unsafe { mullo_epi16(_mm256_and_si256(x, mask_low), mul_low) };
             let values = _mm256_or_si256(high, low);
             let class = _mm256_sub_epi8(
                 _mm256_subs_epu8(values, fifty_one),
@@ -494,19 +629,20 @@ pub(crate) unsafe fn encode_64(
     let r0 = cvt!(b0, unshifted);
     let r1 = cvt!(b1, shifted);
     let r2 = cvt!(b2, unshifted);
+    let r2_hi = _mm256_extracti128_si256::<1>(r2);
+    let tail64 =
+        ((_mm_cvtsi128_si64(r2_hi) as u64) & 0x0000_ffff_ffff_ffff) | 0x3d3d_0000_0000_0000;
     unsafe {
         _mm256_storeu_si256(dst.cast(), r0);
         _mm256_storeu_si256(dst.add(32).cast(), r1);
         _mm_storeu_si128(dst.add(64).cast(), _mm256_castsi256_si128(r2));
-        _mm_storel_epi64(dst.add(80).cast(), _mm256_extracti128_si256::<1>(r2));
+        (dst.add(80) as *mut u64).write_unaligned(tail64);
     }
-    output[86].write(b'=');
-    output[87].write(b'=');
     88
 }
 
 /// Encode exactly 128 bytes into 172 padded characters in one pass, sharing
-/// one set of constants across all six SIMD blocks (no overlap, no scalar tail).
+/// one set of constants across all five YMM blocks and the 8-byte XMM tail.
 ///
 /// # Safety
 /// AVX2 must be available, `input.len() == 128`, and `output.len() >= 172`.
@@ -518,8 +654,8 @@ pub(crate) unsafe fn encode_128(
 ) -> usize {
     debug_assert_eq!(input.len(), 128);
     debug_assert!(output.len() >= 172);
-    let mul_high = std::hint::black_box(_mm256_set1_epi32(0x04000040));
-    let mul_low = std::hint::black_box(_mm256_set1_epi32(0x01000010));
+    let mul_high = _mm256_set1_epi32(0x04000040);
+    let mul_low = _mm256_set1_epi32(0x01000010);
     let (s62, s63) = match alphabet {
         Alphabet::Standard => (-19, -16),
         Alphabet::UrlSafe => (-17, 32),
@@ -544,7 +680,7 @@ pub(crate) unsafe fn encode_128(
         ($bytes:expr, $shuf:expr) => {{
             let x = _mm256_shuffle_epi8($bytes, $shuf);
             let high = unsafe { mulhi_epu16(_mm256_and_si256(x, mask_high), mul_high) };
-            let low = _mm256_mullo_epi16(_mm256_and_si256(x, mask_low), mul_low);
+            let low = unsafe { mullo_epi16(_mm256_and_si256(x, mask_low), mul_low) };
             let values = _mm256_or_si256(high, low);
             let class = _mm256_sub_epi8(
                 _mm256_subs_epu8(values, fifty_one),
@@ -562,33 +698,46 @@ pub(crate) unsafe fn encode_128(
         )
     };
     let b1 = unsafe { _mm256_loadu_si256(src.add(20).cast()) };
+    let b2 = unsafe { _mm256_loadu_si256(src.add(44).cast()) };
+    let b3 = unsafe { _mm256_loadu_si256(src.add(68).cast()) };
     let r0 = cvt!(b0, unshifted);
     let r1 = cvt!(b1, shifted);
+    let r2 = cvt!(b2, shifted);
+    let r3 = cvt!(b3, shifted);
+    let b4 = unsafe { _mm256_loadu_si256(src.add(92).cast()) };
+    let tail_in = unsafe { _mm_loadl_epi64(src.add(120).cast()) };
     unsafe {
         _mm256_storeu_si256(dst.cast(), r0);
         _mm256_storeu_si256(dst.add(32).cast(), r1);
-    }
-    let b2 = unsafe { _mm256_loadu_si256(src.add(44).cast()) };
-    let b3 = unsafe { _mm256_loadu_si256(src.add(68).cast()) };
-    let r2 = cvt!(b2, shifted);
-    let r3 = cvt!(b3, shifted);
-    unsafe {
         _mm256_storeu_si256(dst.add(64).cast(), r2);
         _mm256_storeu_si256(dst.add(96).cast(), r3);
     }
-    let b4 = unsafe { _mm256_loadu_si256(src.add(92).cast()) };
-    let tail_in = unsafe { _mm_loadl_epi64(src.add(120).cast()) };
-    let b5 = _mm256_set_m128i(_mm_setzero_si128(), tail_in);
     let r4 = cvt!(b4, shifted);
-    let r5 = cvt!(b5, unshifted);
-    let t_lo = _mm256_castsi256_si128(r5);
-    let t_hi = _mm_srli_si128::<8>(t_lo);
+    let xt = _mm_shuffle_epi8(tail_in, _mm256_castsi256_si128(unshifted));
+    let ht = unsafe {
+        mulhi_epu16_128(
+            _mm_and_si128(xt, _mm256_castsi256_si128(mask_high)),
+            _mm256_castsi256_si128(mul_high),
+        )
+    };
+    let lt = unsafe {
+        mullo_epi16_128(
+            _mm_and_si128(xt, _mm256_castsi256_si128(mask_low)),
+            _mm256_castsi256_si128(mul_low),
+        )
+    };
+    let vt = _mm_or_si128(ht, lt);
+    let ct = _mm_sub_epi8(
+        _mm_subs_epu8(vt, _mm256_castsi256_si128(fifty_one)),
+        _mm_cmpgt_epi8(vt, _mm256_castsi256_si128(twenty_five)),
+    );
+    let rt = _mm_add_epi8(vt, _mm_shuffle_epi8(_mm256_castsi256_si128(offsets), ct));
+    let hi32 = ((_mm_extract_epi32::<2>(rt) as u32) & 0x00ff_ffff) | ((b'=' as u32) << 24);
     unsafe {
         _mm256_storeu_si256(dst.add(128).cast(), r4);
-        _mm_storel_epi64(dst.add(160).cast(), t_lo);
-        _mm_storeu_si32(dst.add(168).cast(), t_hi);
+        _mm_storel_epi64(dst.add(160).cast(), rt);
+        (dst.add(168) as *mut u32).write_unaligned(hi32);
     }
-    output[171].write(b'=');
     172
 }
 
@@ -607,8 +756,8 @@ pub(crate) unsafe fn encode_load16(
 ) -> usize {
     let mut at = 0usize;
     let mut out = 0usize;
-    let mul_high = std::hint::black_box(_mm256_set1_epi32(0x04000040));
-    let mul_low = std::hint::black_box(_mm256_set1_epi32(0x01000010));
+    let mul_high = _mm256_set1_epi32(0x04000040);
+    let mul_low = _mm256_set1_epi32(0x01000010);
     let (s62, s63) = match alphabet {
         Alphabet::Standard => (-19, -16),
         Alphabet::UrlSafe => (-17, 32),
@@ -639,7 +788,7 @@ pub(crate) unsafe fn encode_load16(
             let x = _mm256_shuffle_epi8($bytes, shuffle);
             // SAFETY: this kernel only runs after AVX2 detection.
             let high = unsafe { mulhi_epu16(_mm256_and_si256(x, mask_high), mul_high) };
-            let low = _mm256_mullo_epi16(_mm256_and_si256(x, mask_low), mul_low);
+            let low = unsafe { mullo_epi16(_mm256_and_si256(x, mask_low), mul_low) };
             let values = _mm256_or_si256(high, low);
             let class = _mm256_sub_epi8(
                 _mm256_subs_epu8(values, fifty_one),

@@ -1,120 +1,165 @@
-//! AArch64 NEON bulk kernels; tails are left to the portable codec.
-use crate::Alphabet;
-use std::arch::aarch64::*;
+//! AArch64 NEON bulk kernels using hardware de-interleaving (`vld3q_u8` / `vld4q_u8`),
+//! 64-byte hardware table lookup (`vqtbl4q_u8` / `vqtbx4q_u8`), and interleaving stores
+//! (`vst4q_u8` / `vst3q_u8`) — zero stack spills (Muła & Lemire, ACM TWEB 2018).
 
+use crate::Alphabet;
+use crate::tables::{STANDARD_ALPHABET, URL_ALPHABET};
+use std::arch::aarch64::*;
+use std::mem::MaybeUninit;
+
+const fn make_neon_lut(url: bool, hi: bool) -> [u8; 64] {
+    let mut tbl = [0x80u8; 64];
+    if hi {
+        let mut i = 0u8;
+        while i < 26 {
+            tbl[(b'A' - 64 + i) as usize] = i;
+            tbl[(b'a' - 64 + i) as usize] = i + 26;
+            i += 1;
+        }
+        if url {
+            tbl[(b'_' - 64) as usize] = 63;
+        }
+    } else {
+        let mut d = 0u8;
+        while d < 10 {
+            tbl[(b'0' + d) as usize] = d + 52;
+            d += 1;
+        }
+        if url {
+            tbl[b'-' as usize] = 62;
+        } else {
+            tbl[b'+' as usize] = 62;
+            tbl[b'/' as usize] = 63;
+        }
+    }
+    tbl
+}
+
+static STD_DEC_LO: [u8; 64] = make_neon_lut(false, false);
+static STD_DEC_HI: [u8; 64] = make_neon_lut(false, true);
+static URL_DEC_LO: [u8; 64] = make_neon_lut(true, false);
+static URL_DEC_HI: [u8; 64] = make_neon_lut(true, true);
+
+/// Encode complete 48-byte blocks into 64-byte Base64 outputs using NEON
+/// `vld3q_u8` + `vqtbl4q_u8` + `vst4q_u8`.
+///
 /// # Safety
 /// The CPU must support NEON, and `output` must fit every encoded group.
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn encode(
     input: &[u8],
-    output: &mut [std::mem::MaybeUninit<u8>],
+    output: &mut [MaybeUninit<u8>],
     alphabet: Alphabet,
 ) -> usize {
-    let mut at = 0;
-    while input.len().saturating_sub(at) >= 16 {
-        // SAFETY: input has at least 16 bytes; output has 16 bytes per
-        // 12-byte group. NEON support is a precondition of this function.
-        unsafe {
-            let bytes = vld1q_u8(input.as_ptr().add(at));
-            let indices = [0, 0, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11];
-            // Rule 1: shuffle bytes into independent 24-bit groups, then
-            // extract their four six-bit digits with shifts and masks.
-            let x = vreinterpretq_u32_u8(vqtbl1q_u8(bytes, vld1q_u8(indices.as_ptr())));
-            let a = vandq_u32(vshrq_n_u32::<2>(x), vdupq_n_u32(0x0000003f));
-            let b = vorrq_u32(
-                vandq_u32(vshlq_n_u32::<4>(x), vdupq_n_u32(0x00003000)),
-                vandq_u32(vshrq_n_u32::<12>(x), vdupq_n_u32(0x00000f00)),
+    let table = match alphabet {
+        Alphabet::Standard => STANDARD_ALPHABET,
+        Alphabet::UrlSafe => URL_ALPHABET,
+    };
+    let src = input.as_ptr();
+    let dst = output.as_mut_ptr().cast::<u8>();
+    let mut at = 0usize;
+    let mut out = 0usize;
+
+    // SAFETY: `table` is 64 bytes; NEON support is guaranteed by the caller.
+    unsafe {
+        let lut = vld1q_u8_x4(table.as_ptr());
+        let mask3f = vdupq_n_u8(0x3f);
+
+        while input.len() - at >= 48 {
+            let rgb = vld3q_u8(src.add(at));
+            let s0 = vshrq_n_u8::<2>(rgb.0);
+            let s1 = vandq_u8(
+                vorrq_u8(vshlq_n_u8::<4>(rgb.0), vshrq_n_u8::<4>(rgb.1)),
+                mask3f,
             );
-            let c = vorrq_u32(
-                vandq_u32(vshlq_n_u32::<2>(x), vdupq_n_u32(0x003c0000)),
-                vandq_u32(vshrq_n_u32::<14>(x), vdupq_n_u32(0x00030000)),
+            let s2 = vandq_u8(
+                vorrq_u8(vshlq_n_u8::<2>(rgb.1), vshrq_n_u8::<6>(rgb.2)),
+                mask3f,
             );
-            let d = vandq_u32(x, vdupq_n_u32(0x3f000000));
-            let values = vreinterpretq_u8_u32(vorrq_u32(vorrq_u32(a, b), vorrq_u32(c, d)));
-            let gt25 = vcgtq_u8(values, vdupq_n_u8(25));
-            let gt51 = vcgtq_u8(values, vdupq_n_u8(51));
-            let gt61 = vcgtq_u8(values, vdupq_n_u8(61));
-            let gt62 = vcgtq_u8(values, vdupq_n_u8(62));
-            let mut result = vaddq_u8(values, vdupq_n_u8(65));
-            result = vaddq_u8(result, vandq_u8(gt25, vdupq_n_u8(6)));
-            result = vsubq_u8(result, vandq_u8(gt51, vdupq_n_u8(75)));
-            let (adjust62, adjust63) = match alphabet {
-                Alphabet::Standard => (15, 3),
-                Alphabet::UrlSafe => (13, 49),
-            };
-            result = vsubq_u8(result, vandq_u8(gt61, vdupq_n_u8(adjust62)));
-            result = vaddq_u8(result, vandq_u8(gt62, vdupq_n_u8(adjust63)));
-            vst1q_u8(output.as_mut_ptr().add(at / 12 * 16).cast(), result);
+            let s3 = vandq_u8(rgb.2, mask3f);
+
+            let c0 = vqtbl4q_u8(lut, s0);
+            let c1 = vqtbl4q_u8(lut, s1);
+            let c2 = vqtbl4q_u8(lut, s2);
+            let c3 = vqtbl4q_u8(lut, s3);
+
+            vst4q_u8(dst.add(out), uint8x16x4_t(c0, c1, c2, c3));
+            at += 48;
+            out += 64;
         }
-        at += 12;
     }
     at
 }
 
+fn first_invalid(input: &[u8], alphabet: Alphabet) -> usize {
+    input
+        .iter()
+        .position(|&byte| match alphabet {
+            Alphabet::Standard => !(byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/'),
+            Alphabet::UrlSafe => !(byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+        })
+        .unwrap_or(0)
+}
+
+/// Decode complete 64-byte Base64 blocks into 48-byte binary outputs using NEON
+/// `vld4q_u8` + `vqtbl4q_u8`/`vqtbx4q_u8` + `vst3q_u8`, validating all 256 byte
+/// values via MSB accumulation (`err |= raw | val`) with zero stack spills.
+///
 /// # Safety
-/// The CPU must support NEON, and output must fit 12 bytes per input block.
+/// The CPU must support NEON, `input.len()` must be a multiple of 64 (or the
+/// caller only relies on complete 64-byte blocks), and `output` must fit 48
+/// bytes per 64-byte input block.
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn decode(
     input: &[u8],
-    output: &mut [std::mem::MaybeUninit<u8>],
+    output: &mut [MaybeUninit<u8>],
     alphabet: Alphabet,
 ) -> Result<usize, usize> {
-    let blocks = input.len() / 16;
-    for block in 0..blocks {
-        // SAFETY: input and output bounds follow from the number of complete
-        // blocks and the caller's output-length contract. NEON was detected.
-        unsafe {
-            let bytes = vld1q_u8(input.as_ptr().add(block * 16));
-            let range = |lo, hi| {
-                vandq_u8(
-                    vcgeq_u8(bytes, vdupq_n_u8(lo)),
-                    vcleq_u8(bytes, vdupq_n_u8(hi)),
-                )
-            };
-            let upper = range(b'A', b'Z');
-            let lower = range(b'a', b'z');
-            let digit = range(b'0', b'9');
-            let (c62, c63) = match alphabet {
-                Alphabet::Standard => (b'+', b'/'),
-                Alphabet::UrlSafe => (b'-', b'_'),
-            };
-            let is62 = vceqq_u8(bytes, vdupq_n_u8(c62));
-            let is63 = vceqq_u8(bytes, vdupq_n_u8(c63));
-            let valid = vorrq_u8(
-                vorrq_u8(upper, lower),
-                vorrq_u8(digit, vorrq_u8(is62, is63)),
-            );
-            // Rule 3: detect the common valid block in parallel; locate errors
-            // with a scalar scan only when the vector contains an invalid byte.
-            if vminvq_u8(valid) != 255 {
-                let mut masks = [0u8; 16];
-                vst1q_u8(masks.as_mut_ptr(), valid);
-                return Err(block * 16 + masks.iter().position(|&b| b == 0).unwrap_or(0));
-            }
-            // Rule 1: parallel interval mapping; group values into bytes.
-            let values = vorrq_u8(
-                vorrq_u8(
-                    vandq_u8(upper, vsubq_u8(bytes, vdupq_n_u8(b'A'))),
-                    vandq_u8(lower, vsubq_u8(bytes, vdupq_n_u8(b'a' - 26))),
-                ),
-                vorrq_u8(
-                    vandq_u8(digit, vaddq_u8(bytes, vdupq_n_u8(4))),
-                    vorrq_u8(
-                        vandq_u8(is62, vdupq_n_u8(62)),
-                        vandq_u8(is63, vdupq_n_u8(63)),
-                    ),
-                ),
-            );
-            let mut digits = [0u8; 16];
-            vst1q_u8(digits.as_mut_ptr(), values);
-            for group in 0..4 {
-                let i = group * 4;
-                let o = block * 12 + group * 3;
-                output[o].write(digits[i] << 2 | digits[i + 1] >> 4);
-                output[o + 1].write(digits[i + 1] << 4 | digits[i + 2] >> 2);
-                output[o + 2].write(digits[i + 2] << 6 | digits[i + 3]);
-            }
+    let (lo_tbl, hi_tbl) = match alphabet {
+        Alphabet::Standard => (&STD_DEC_LO, &STD_DEC_HI),
+        Alphabet::UrlSafe => (&URL_DEC_LO, &URL_DEC_HI),
+    };
+    let blocks = input.len() / 64;
+    if blocks == 0 {
+        return Ok(0);
+    }
+    let src = input.as_ptr();
+    let dst = output.as_mut_ptr().cast::<u8>();
+
+    // SAFETY: `lo_tbl` and `hi_tbl` are 64 bytes each; `blocks * 64 <= input.len()`
+    // and `blocks * 48 <= output.len()`.
+    unsafe {
+        let lut_lo = vld1q_u8_x4(lo_tbl.as_ptr());
+        let lut_hi = vld1q_u8_x4(hi_tbl.as_ptr());
+        let v64 = vdupq_n_u8(64);
+        let mut err = vdupq_n_u8(0);
+
+        macro_rules! lookup {
+            ($x:expr) => {{
+                let lo = vqtbl4q_u8(lut_lo, $x);
+                let val = vqtbx4q_u8(lo, lut_hi, vsubq_u8($x, v64));
+                err = vorrq_u8(err, vorrq_u8($x, val));
+                val
+            }};
+        }
+
+        for block in 0..blocks {
+            let q = vld4q_u8(src.add(block * 64));
+            let v0 = lookup!(q.0);
+            let v1 = lookup!(q.1);
+            let v2 = lookup!(q.2);
+            let v3 = lookup!(q.3);
+
+            let out0 = vorrq_u8(vshlq_n_u8::<2>(v0), vshrq_n_u8::<4>(v1));
+            let out1 = vorrq_u8(vshlq_n_u8::<4>(v1), vshrq_n_u8::<2>(v2));
+            let out2 = vorrq_u8(vshlq_n_u8::<6>(v2), v3);
+
+            vst3q_u8(dst.add(block * 48), uint8x16x3_t(out0, out1, out2));
+        }
+
+        if (vmaxvq_u8(err) & 0x80) != 0 {
+            return Err(first_invalid(&input[..blocks * 64], alphabet));
         }
     }
-    Ok(blocks * 16)
+    Ok(blocks * 64)
 }

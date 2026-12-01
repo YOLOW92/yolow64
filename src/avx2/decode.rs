@@ -1,11 +1,10 @@
 use super::decode_asm::{
     STD_PARAMS, URL_PARAMS, yolow64_decode_mime76_std, yolow64_decode_mime76_url,
-    yolow64_decode_pem64_std, yolow64_decode_pem64_url, yolow64_decode_std4,
-    yolow64_decode_std4_exact, yolow64_decode_std4_nt, yolow64_decode_url4,
-    yolow64_decode_url4_exact, yolow64_decode_url4_nt, yolow64_validate4,
+    yolow64_decode_pem64_std, yolow64_decode_pem64_url, yolow64_decode_std_any,
+    yolow64_decode_std4_nt, yolow64_decode_url_any, yolow64_decode_url4_nt, yolow64_validate4,
 };
-use super::decode_short::{decode44, decode88};
 use crate::Alphabet;
+use crate::tables::{STANDARD_DECODE_TABLE, URL_DECODE_TABLE};
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
@@ -28,10 +27,54 @@ const fn membership(url: bool) -> [u8; 16] {
 pub(super) const STANDARD_MEMBERSHIP: [u8; 16] = membership(false);
 pub(super) const URL_MEMBERSHIP: [u8; 16] = membership(true);
 
+pub(super) const HIGH_LUT_DM: [i8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, -128, -1, -1, -1, -1, -1, -1, -1, -1];
+pub(super) const ROLL_STD_MINUB: [i8; 16] =
+    [0, 0, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0];
+pub(super) const ROLL_URL_SPLIT: [i8; 16] =
+    [0, 0, 17, 4, -65, -65, -32, -71, -71, 0, 0, 0, 0, 0, 0, 0];
+
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) unsafe fn first_bad_lane128(bad: __m128i) -> usize {
+    let eq = _mm_cmpeq_epi8(bad, _mm_setzero_si128());
+    let mask = (!(_mm_movemask_epi8(eq) as u32)) & 0xffff;
+    mask.trailing_zeros() as usize
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) unsafe fn first_bad_lane256(bad: __m256i) -> usize {
+    let eq = _mm256_cmpeq_epi8(bad, _mm256_setzero_si256());
+    let mask = !(_mm256_movemask_epi8(eq) as u32);
+    mask.trailing_zeros() as usize
+}
+
+/// First non-alphabet byte, used only when a speculative vector loop detects
+/// an error. '=' is not in the bulk alphabet.
+pub(super) fn first_invalid(input: &[u8], alphabet: Alphabet) -> usize {
+    input
+        .iter()
+        .position(|&byte| match alphabet {
+            Alphabet::Standard => !(byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/'),
+            Alphabet::UrlSafe => !(byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+        })
+        .unwrap_or(0)
+}
+
+#[cold]
+#[inline(never)]
+fn make_decode_error(input: &[u8], offset: usize) -> crate::Error {
+    let byte = input[offset];
+    if byte == b'=' {
+        crate::Error::InvalidPadding
+    } else {
+        crate::Error::InvalidByte { byte, offset }
+    }
+}
+
 /// Single-pass zero-copy AVX2 line decoder for MIME-76 (76 chars + CRLF/LF)
-/// and PEM-64 (64 chars + CRLF/LF). Returns `Some((consumed_input, written_output))`
-/// when at least one complete line was decoded validly, or `None` to fall back
-/// to general SIMD whitespace filtering.
+/// and PEM-64 (64 chars + CRLF/LF).
 ///
 /// # Safety
 /// AVX2 must be available.
@@ -96,8 +139,6 @@ pub(crate) unsafe fn decode_mime_lines(
 }
 
 /// Validate a complete-32-byte-block prefix using De Morgan `vpandn` AVX2.
-/// Returns `true` iff every byte in `input[..input.len() / 32 * 32]` belongs
-/// to `alphabet`.
 ///
 /// # Safety
 /// AVX2 must be available.
@@ -143,268 +184,186 @@ pub(crate) unsafe fn validate_bulk(input: &[u8], alphabet: Alphabet) -> bool {
     _mm256_testz_si256(err, err) != 0
 }
 
-pub(super) const HIGH_LUT_DM: [i8; 16] =
-    [1, 2, 4, 8, 16, 32, 64, -128, -1, -1, -1, -1, -1, -1, -1, -1];
-pub(super) const ROLL_STD_MINUB: [i8; 16] =
-    [0, 0, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0];
-pub(super) const ROLL_URL_SPLIT: [i8; 16] =
-    [0, 0, 17, 4, -65, -65, -32, -71, -71, 0, 0, 0, 0, 0, 0, 0];
-
-#[target_feature(enable = "avx2")]
 #[inline]
-pub(super) unsafe fn first_bad_lane128(bad: __m128i) -> usize {
-    let eq = _mm_cmpeq_epi8(bad, _mm_setzero_si128());
-    let mask = (!(_mm_movemask_epi8(eq) as u32)) & 0xffff;
-    mask.trailing_zeros() as usize
-}
-
-#[target_feature(enable = "avx2")]
-#[inline]
-pub(super) unsafe fn first_bad_lane256(bad: __m256i) -> usize {
-    let eq = _mm256_cmpeq_epi8(bad, _mm256_setzero_si256());
-    let mask = !(_mm256_movemask_epi8(eq) as u32);
-    mask.trailing_zeros() as usize
-}
-
-#[inline]
-pub(super) unsafe fn decode_bulk4(
+unsafe fn decode_any_asm(
     src: *const u8,
     dst: *mut u8,
-    groups: usize,
+    len: usize,
     alphabet: Alphabet,
-    has_slack: bool,
-    streaming: bool,
+    pad_mode: usize,
 ) -> usize {
-    let head_out = groups * 96;
-    let use_nt = groups >= 32
-        && (dst as usize).is_multiple_of(16)
-        && (streaming || head_out >= crate::cpu::stream_floor());
     unsafe {
-        match (alphabet, use_nt, has_slack) {
-            (Alphabet::Standard, true, _) => yolow64_decode_std4_nt(src, dst, groups, &STD_PARAMS),
-            (Alphabet::Standard, false, true) => yolow64_decode_std4(src, dst, groups, &STD_PARAMS),
-            (Alphabet::Standard, false, false) => {
-                yolow64_decode_std4_exact(src, dst, groups, &STD_PARAMS)
-            }
-            (Alphabet::UrlSafe, true, _) => yolow64_decode_url4_nt(src, dst, groups, &URL_PARAMS),
-            (Alphabet::UrlSafe, false, true) => yolow64_decode_url4(src, dst, groups, &URL_PARAMS),
-            (Alphabet::UrlSafe, false, false) => {
-                yolow64_decode_url4_exact(src, dst, groups, &URL_PARAMS)
-            }
+        match alphabet {
+            Alphabet::Standard => yolow64_decode_std_any(src, dst, len, &STD_PARAMS, pad_mode),
+            Alphabet::UrlSafe => yolow64_decode_url_any(src, dst, len, &URL_PARAMS, pad_mode),
         }
     }
 }
 
-/// Decode `groups * 128 + 44` padded base64 characters (`groups >= 1`) to
-/// `groups * 96 + 32` bytes in one call.
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_op_in_unsafe_fn)]
+/// Unified AVX2 decoder handling unpadded (`pad_mode == 0`, `len >= 32`),
+/// single-`=` (`pad_mode == 1`, `len >= 48`), and double-`==` (`pad_mode == 2`,
+/// `len >= 48`) inputs in a single assembly pass with zero trailing output spill.
+///
+/// For streaming / LLC-exceeding buffers (`>= 4 KiB`), uses Bézout's identity
+/// (`gcd(3, 32) = 1`, `3^-1 ≡ 11 (mod 32)`) to peel `0..=31` quartets so *any*
+/// output pointer alignment enters the 32-byte `vmovntdq %ymm` streaming loop.
+///
+/// # Safety
+/// AVX2 must be available, `input.len()` must be a multiple of 4 (`>= 32` for
+/// `pad_mode == 0`, `>= 48` for `pad_mode in 1..=2`), and trailing padding
+/// characters must match `pad_mode`.
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn decode_hash4_tail44(
+pub(crate) unsafe fn decode_any_full(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
     alphabet: Alphabet,
     streaming: bool,
+    pad_mode: usize,
 ) -> Result<usize, crate::Error> {
-    let groups = input.len() / 128;
-    let head_in = groups * 128;
-    let head_out = groups * 96;
-    let total_out = head_out + 32;
-    if output.len() < total_out {
+    debug_assert!(input.len().is_multiple_of(4));
+    debug_assert!(if pad_mode == 0 {
+        input.len() >= 32
+    } else {
+        input.len() >= 48 && pad_mode <= 2
+    });
+    let out_len = input.len() / 4 * 3 - pad_mode;
+    if output.len() < out_len {
         return Err(crate::Error::OutputTooSmall);
     }
-    let status = decode_bulk4(
-        input.as_ptr(),
-        output.as_mut_ptr().cast(),
-        groups,
-        alphabet,
-        true,
-        streaming,
-    );
-    if status != usize::MAX {
-        let offset = first_invalid(&input[..head_in], alphabet);
-        let byte = input[offset];
-        return Err(if byte == b'=' {
-            crate::Error::InvalidPadding
-        } else {
-            crate::Error::InvalidByte { byte, offset }
-        });
+
+    let full_prefix = if pad_mode == 0 {
+        input.len()
+    } else {
+        input.len() - 4
+    };
+    let use_nt = full_prefix >= 4096 && (streaming || out_len >= crate::cpu::stream_floor());
+    if use_nt {
+        return unsafe { decode_nt32_bezout(input, output, out_len, alphabet, pad_mode) };
     }
-    decode44(
-        &input[head_in..],
-        &mut output[head_out..total_out],
-        alphabet,
-    )
-    .map_err(|err| match err {
-        crate::Error::InvalidByte { byte, offset } => crate::Error::InvalidByte {
-            byte,
-            offset: head_in + offset,
-        },
-        other => other,
-    })?;
-    Ok(total_out)
+
+    let status = unsafe {
+        decode_any_asm(
+            input.as_ptr(),
+            output.as_mut_ptr().cast(),
+            input.len(),
+            alphabet,
+            pad_mode,
+        )
+    };
+    if status == usize::MAX {
+        return Ok(out_len);
+    }
+    if status == usize::MAX - 2 {
+        return Err(crate::Error::InvalidPadding);
+    }
+    let valid_end = input.len() - pad_mode;
+    let offset = first_invalid(&input[..valid_end], alphabet);
+    Err(make_decode_error(input, offset))
 }
 
-/// Decode `groups * 128 + 88` padded base64 characters (`groups >= 1`) to
-/// `groups * 96 + 64` bytes in one call.
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_op_in_unsafe_fn)]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn decode_hash4_tail88(
+unsafe fn decode_nt32_bezout(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
+    out_len: usize,
     alphabet: Alphabet,
-    streaming: bool,
+    pad_mode: usize,
 ) -> Result<usize, crate::Error> {
-    let groups = input.len() / 128;
-    let head_in = groups * 128;
-    let head_out = groups * 96;
-    let total_out = head_out + 64;
-    if output.len() < total_out {
-        return Err(crate::Error::OutputTooSmall);
+    let src = input.as_ptr();
+    let dst = output.as_mut_ptr().cast::<u8>();
+    // Bézout peel: gcd(3, 32) = 1 with 3 * 11 = 33 ≡ 1 (mod 32).
+    // Peeling `q = ((-dst) mod 32) * 11 mod 32` quartets advances `dst` to a
+    // strict 32-byte boundary for EVERY possible output pointer alignment.
+    let r = (32 - (dst as usize & 31)) & 31;
+    let peel_q = (r * 11) & 31;
+    let peel_in = peel_q * 4;
+    let peel_out = peel_q * 3;
+    if peel_q != 0 {
+        let table = match alphabet {
+            Alphabet::Standard => &STANDARD_DECODE_TABLE,
+            Alphabet::UrlSafe => &URL_DECODE_TABLE,
+        };
+        for q in 0..peel_q {
+            let p = q * 4;
+            let o = q * 3;
+            // SAFETY: `peel_in <= 124 < 4096 <= full_prefix` and `peel_out <= 93 < out_len`.
+            unsafe {
+                let a = *table.get_unchecked(*src.add(p) as usize);
+                let b = *table.get_unchecked(*src.add(p + 1) as usize);
+                let c = *table.get_unchecked(*src.add(p + 2) as usize);
+                let d = *table.get_unchecked(*src.add(p + 3) as usize);
+                if (a | b | c | d) == 0xff {
+                    let offset = first_invalid(&input[..peel_in], alphabet);
+                    return Err(make_decode_error(input, offset));
+                }
+                let bits = (u32::from(a) << 18)
+                    | (u32::from(b) << 12)
+                    | (u32::from(c) << 6)
+                    | u32::from(d);
+                *dst.add(o) = (bits >> 16) as u8;
+                *dst.add(o + 1) = (bits >> 8) as u8;
+                *dst.add(o + 2) = bits as u8;
+            }
+        }
     }
-    let status = decode_bulk4(
-        input.as_ptr(),
-        output.as_mut_ptr().cast(),
-        groups,
-        alphabet,
-        true,
-        streaming,
-    );
+
+    let full_prefix = if pad_mode == 0 {
+        input.len()
+    } else {
+        input.len() - 4
+    };
+    let groups = (full_prefix - peel_in) / 128;
+    let nt_in = groups * 128;
+    debug_assert_eq!((dst as usize + peel_out) & 31, 0);
+    // SAFETY: AVX2 available, `dst + peel_out` is 32-byte aligned, `groups * 128` fits.
+    let status = unsafe {
+        match alphabet {
+            Alphabet::Standard => {
+                yolow64_decode_std4_nt(src.add(peel_in), dst.add(peel_out), groups, &STD_PARAMS)
+            }
+            Alphabet::UrlSafe => {
+                yolow64_decode_url4_nt(src.add(peel_in), dst.add(peel_out), groups, &URL_PARAMS)
+            }
+        }
+    };
     if status != usize::MAX {
-        let offset = first_invalid(&input[..head_in], alphabet);
-        let byte = input[offset];
-        return Err(if byte == b'=' {
-            crate::Error::InvalidPadding
-        } else {
-            crate::Error::InvalidByte { byte, offset }
-        });
+        let offset = peel_in + first_invalid(&input[peel_in..peel_in + nt_in], alphabet);
+        return Err(make_decode_error(input, offset));
     }
-    decode88(
-        &input[head_in..],
-        &mut output[head_out..total_out],
-        alphabet,
-    )
-    .map_err(|err| match err {
-        crate::Error::InvalidByte { byte, offset } => crate::Error::InvalidByte {
-            byte,
-            offset: head_in + offset,
-        },
-        other => other,
-    })?;
-    Ok(total_out)
-}
 
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn decode_any_tail<const URL: bool>(
-    input: &[u8],
-    output: &mut [MaybeUninit<u8>],
-    start_block: usize,
-) -> Result<usize, usize> {
-    let low_table = if URL {
-        &URL_MEMBERSHIP
+    let tail_start = peel_in + nt_in;
+    if tail_start == input.len() {
+        return Ok(out_len);
+    }
+    let min_tail = if pad_mode == 0 { 32 } else { 48 };
+    let start = if input.len() - tail_start >= min_tail {
+        tail_start
     } else {
-        &STANDARD_MEMBERSHIP
+        input.len() - min_tail
     };
-    let roll = if URL {
-        &ROLL_URL_SPLIT
-    } else {
-        &ROLL_STD_MINUB
+    // SAFETY: `yolow64_decode_*4_nt` issued `sfence`, so temporal overlap is coherent.
+    let status = unsafe {
+        decode_any_asm(
+            src.add(start),
+            dst.add(start / 4 * 3),
+            input.len() - start,
+            alphabet,
+            pad_mode,
+        )
     };
-    // SAFETY: these arrays contain 16 bytes, exactly the size of the loads.
-    let low_lut =
-        unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(low_table.as_ptr().cast())) };
-    let roll_lut = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(roll.as_ptr().cast())) };
-    let high_lut =
-        unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(HIGH_LUT_DM.as_ptr().cast())) };
-    let mask15 = _mm256_set1_epi8(15);
-    let extra = _mm256_set1_epi8(if URL { 94 } else { 63 });
-    let pair_mul = _mm256_set1_epi16(0x0140);
-    let quad_mul = _mm256_set1_epi32(0x0001_1000);
-    let shuffle = _mm256_setr_epi8(
-        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1, 2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13,
-        12, -1, -1, -1, -1,
-    );
-
-    macro_rules! translate_at {
-        ($offset:expr) => {{
-            // SAFETY: the caller guarantees the 32-byte window is in-bounds.
-            let bytes = unsafe { _mm256_loadu_si256(input.as_ptr().add($offset).cast()) };
-            let high = _mm256_and_si256(_mm256_srli_epi16(bytes, 4), mask15);
-            let bad = _mm256_andnot_si256(
-                _mm256_shuffle_epi8(low_lut, bytes),
-                _mm256_shuffle_epi8(high_lut, high),
-            );
-            let values = if URL {
-                let index = _mm256_sub_epi8(high, _mm256_cmpgt_epi8(bytes, extra));
-                _mm256_add_epi8(bytes, _mm256_shuffle_epi8(roll_lut, index))
-            } else {
-                let raw = _mm256_add_epi8(bytes, _mm256_shuffle_epi8(roll_lut, high));
-                _mm256_min_epu8(raw, extra)
-            };
-            (values, bad)
-        }};
+    if status == usize::MAX {
+        return Ok(out_len);
     }
-    macro_rules! store_at_exact {
-        ($values:expr, $offset:expr) => {{
-            let pairs = _mm256_maddubs_epi16($values, pair_mul);
-            let groups = _mm256_madd_epi16(pairs, quad_mul);
-            let packed = _mm256_shuffle_epi8(groups, shuffle);
-            let hi = _mm256_extracti128_si256::<1>(packed);
-            // SAFETY: writes strictly 24 bytes at `$offset..$offset+24`.
-            unsafe {
-                let dst = output.as_mut_ptr().add($offset);
-                _mm_storeu_si128(dst.cast(), _mm256_castsi256_si128(packed));
-                _mm_storel_epi64(dst.add(12).cast(), hi);
-                (dst.add(20) as *mut i32).write_unaligned(_mm_extract_epi32::<2>(hi));
-            }
-        }};
+    if status == usize::MAX - 2 {
+        return Err(crate::Error::InvalidPadding);
     }
-    macro_rules! store_at_next {
-        ($values:expr, $offset:expr) => {{
-            let pairs = _mm256_maddubs_epi16($values, pair_mul);
-            let groups = _mm256_madd_epi16(pairs, quad_mul);
-            let packed = _mm256_shuffle_epi8(groups, shuffle);
-            // SAFETY: four extra bytes spill into the next block's output,
-            // which is overwritten by a later full block or the overlap block.
-            unsafe {
-                let dst = output.as_mut_ptr().add($offset);
-                _mm_storeu_si128(dst.cast(), _mm256_castsi256_si128(packed));
-                _mm_storeu_si128(dst.add(12).cast(), _mm256_extracti128_si256::<1>(packed));
-            }
-        }};
-    }
-
-    let blocks = input.len() / 32;
-    let rem = input.len() % 32;
-    let mut block = start_block;
-    while block < blocks {
-        let (values, bad) = translate_at!(block * 32);
-        if _mm256_testz_si256(bad, bad) == 0 {
-            return Err(block * 32 + unsafe { first_bad_lane256(bad) });
-        }
-        if block + 1 < blocks || rem >= 8 {
-            store_at_next!(values, block * 24);
-        } else {
-            store_at_exact!(values, block * 24);
-        }
-        block += 1;
-    }
-    if rem != 0 {
-        let start = input.len() - 32;
-        let (values, bad) = translate_at!(start);
-        if _mm256_testz_si256(bad, bad) == 0 {
-            return Err(start + unsafe { first_bad_lane256(bad) });
-        }
-        store_at_exact!(values, start / 4 * 3);
-    }
-    Ok(input.len() / 4 * 3)
+    let valid_end = input.len() - pad_mode;
+    let offset = start + first_invalid(&input[start..valid_end], alphabet);
+    Err(make_decode_error(input, offset))
 }
 
 /// Decode a whitespace-free prefix whose length is a multiple of four and at
-/// least 32. Uses the 4-block assembly loop for the `128`-byte-aligned head
-/// and De Morgan AVX2 plus an optional overlapping block for the remainder.
+/// least 32. Zero trailing output spill.
 ///
 /// # Safety
 /// AVX2 must be available. `input.len()` must be a multiple of four and at
@@ -416,180 +375,11 @@ pub(crate) unsafe fn decode_any_with(
     alphabet: Alphabet,
     streaming: bool,
 ) -> Result<usize, usize> {
-    let start_block = if input.len() >= 128 {
-        let groups = input.len() / 128;
-        let head_in = groups * 128;
-        let head_out = groups * 96;
-        let has_slack = output.len() >= head_out + 4;
-        // SAFETY: AVX2 is available, `head_in <= input.len()`, and `head_out`
-        // (+ 4 if `has_slack`) fits inside `output`.
-        let status = unsafe {
-            decode_bulk4(
-                input.as_ptr(),
-                output.as_mut_ptr().cast(),
-                groups,
-                alphabet,
-                has_slack,
-                streaming,
-            )
-        };
-        if status != usize::MAX {
-            return Err(first_invalid(&input[..head_in], alphabet));
-        }
-        if head_in == input.len() {
-            return Ok(head_out);
-        }
-        groups * 4
-    } else {
-        0usize
-    };
-    match alphabet {
-        Alphabet::Standard => unsafe { decode_any_tail::<false>(input, output, start_block) },
-        Alphabet::UrlSafe => unsafe { decode_any_tail::<true>(input, output, start_block) },
+    match unsafe { decode_any_full(input, output, alphabet, streaming, 0) } {
+        Ok(n) => Ok(n),
+        Err(crate::Error::InvalidByte { offset, .. }) => Err(offset),
+        Err(_) => Err(first_invalid(input, alphabet)),
     }
-}
-
-/// First non-alphabet byte, used only when a speculative vector loop detects
-/// an error. '=' is not in the bulk alphabet.
-pub(super) fn first_invalid(input: &[u8], alphabet: Alphabet) -> usize {
-    input
-        .iter()
-        .position(|&byte| match alphabet {
-            Alphabet::Standard => !(byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/'),
-            Alphabet::UrlSafe => !(byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
-        })
-        .unwrap_or(0)
-}
-
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn decode_blocks_tail<const URL: bool>(
-    input: &[u8],
-    output: &mut [MaybeUninit<u8>],
-    mut block: usize,
-    blocks: usize,
-) -> Result<usize, usize> {
-    let low_table = if URL {
-        &URL_MEMBERSHIP
-    } else {
-        &STANDARD_MEMBERSHIP
-    };
-    let roll = if URL {
-        &ROLL_URL_SPLIT
-    } else {
-        &ROLL_STD_MINUB
-    };
-    // SAFETY: these arrays contain 16 bytes, exactly the size of the loads.
-    let low_lut =
-        unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(low_table.as_ptr().cast())) };
-    let roll_lut = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(roll.as_ptr().cast())) };
-    let high_lut =
-        unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(HIGH_LUT_DM.as_ptr().cast())) };
-    let mask15 = _mm256_set1_epi8(15);
-    let extra = _mm256_set1_epi8(if URL { 94 } else { 63 });
-    let pair_mul = _mm256_set1_epi16(0x0140);
-    let quad_mul = _mm256_set1_epi32(0x0001_1000);
-    let shuffle = _mm256_setr_epi8(
-        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1, 2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13,
-        12, -1, -1, -1, -1,
-    );
-
-    macro_rules! translate {
-        ($block:expr) => {{
-            // SAFETY: the caller ensures `$block` is a complete 32-byte block.
-            let bytes = unsafe { _mm256_loadu_si256(input.as_ptr().add($block * 32).cast()) };
-            let high = _mm256_and_si256(_mm256_srli_epi16(bytes, 4), mask15);
-            let bad = _mm256_andnot_si256(
-                _mm256_shuffle_epi8(low_lut, bytes),
-                _mm256_shuffle_epi8(high_lut, high),
-            );
-            let values = if URL {
-                let index = _mm256_sub_epi8(high, _mm256_cmpgt_epi8(bytes, extra));
-                _mm256_add_epi8(bytes, _mm256_shuffle_epi8(roll_lut, index))
-            } else {
-                let raw = _mm256_add_epi8(bytes, _mm256_shuffle_epi8(roll_lut, high));
-                _mm256_min_epu8(raw, extra)
-            };
-            (values, bad)
-        }};
-    }
-    macro_rules! pack_store {
-        ($values:expr, $block:expr, $next:expr) => {{
-            let pairs = _mm256_maddubs_epi16($values, pair_mul);
-            let groups = _mm256_madd_epi16(pairs, quad_mul);
-            let packed = _mm256_shuffle_epi8(groups, shuffle);
-            let out = $block * 24;
-            if $next {
-                // SAFETY: the next output block exists, so both stores fit.
-                unsafe {
-                    let dst = output.as_mut_ptr().add(out);
-                    _mm_storeu_si128(dst.cast(), _mm256_castsi256_si128(packed));
-                    _mm_storeu_si128(dst.add(12).cast(), _mm256_extracti128_si256::<1>(packed));
-                }
-            } else {
-                let hi = _mm256_extracti128_si256::<1>(packed);
-                // SAFETY: writes strictly 24 bytes at `out..out+24`.
-                unsafe {
-                    let dst = output.as_mut_ptr().add(out);
-                    _mm_storeu_si128(dst.cast(), _mm256_castsi256_si128(packed));
-                    _mm_storel_epi64(dst.add(12).cast(), hi);
-                    (dst.add(20) as *mut i32).write_unaligned(_mm_extract_epi32::<2>(hi));
-                }
-            }
-        }};
-    }
-    macro_rules! check_errors {
-        ($e0:expr, $e1:expr, $block:expr) => {{
-            let errors = _mm256_or_si256($e0, $e1);
-            if _mm256_testz_si256(errors, errors) == 0 {
-                if _mm256_testz_si256($e0, $e0) == 0 {
-                    return Err($block * 32 + unsafe { first_bad_lane256($e0) });
-                }
-                return Err(($block + 1) * 32 + unsafe { first_bad_lane256($e1) });
-            }
-        }};
-    }
-
-    if blocks - block >= 2 {
-        let (mut p0, e0) = translate!(block);
-        let (mut p1, e1) = translate!(block + 1);
-        check_errors!(e0, e1, block);
-        macro_rules! pair_step {
-            ($block:expr) => {{
-                let (v0, e0) = translate!($block);
-                let (v1, e1) = translate!($block + 1);
-                check_errors!(e0, e1, $block);
-                pack_store!(p0, $block - 2, true);
-                pack_store!(p1, $block - 1, true);
-                p0 = v0;
-                p1 = v1;
-            }};
-        }
-        block += 2;
-        let prefetch_end = input.len().saturating_sub(2080) / 32;
-        while block < prefetch_end && blocks - block >= 2 {
-            // SAFETY: `block < prefetch_end` proves the prefetch line is in bounds.
-            unsafe {
-                _mm_prefetch(input.as_ptr().add(block * 32 + 2048).cast(), _MM_HINT_T0);
-            }
-            pair_step!(block);
-            block += 2;
-        }
-        while blocks - block >= 2 {
-            pair_step!(block);
-            block += 2;
-        }
-        pack_store!(p0, block - 2, true);
-        pack_store!(p1, block - 1, block < blocks);
-    }
-    for block in block..blocks {
-        let (values, bad) = translate!(block);
-        if _mm256_testz_si256(bad, bad) == 0 {
-            return Err(block * 32 + unsafe { first_bad_lane256(bad) });
-        }
-        pack_store!(values, block, false);
-    }
-    Ok(blocks * 32)
 }
 
 /// Decode complete blocks of 32 alphabet bytes to 24 bytes, validating in place.
@@ -604,40 +394,10 @@ pub(crate) unsafe fn decode_with(
     alphabet: Alphabet,
     streaming: bool,
 ) -> Result<usize, usize> {
-    let blocks = input.len() / 32;
-    // Dispatch the 4-block assembly loop BEFORE materializing any Rust-side
-    // vector constants so exact multiples of 128 bytes skip dead setup.
-    let block = if blocks >= 4 {
-        let groups = blocks / 4;
-        let has_slack = groups * 4 < blocks || output.len() >= groups * 96 + 4;
-        // SAFETY: AVX2 is guaranteed; `groups * 128` input bytes and
-        // `groups * 96` output bytes are in bounds (plus 4 bytes if `has_slack`).
-        let status = unsafe {
-            decode_bulk4(
-                input.as_ptr(),
-                output.as_mut_ptr().cast(),
-                groups,
-                alphabet,
-                has_slack,
-                streaming,
-            )
-        };
-        if status == usize::MAX - 1 {
-            return Err(first_invalid(input, alphabet));
-        }
-        if status != usize::MAX {
-            return Err(status);
-        }
-        let done = groups * 4;
-        if done == blocks {
-            return Ok(blocks * 32);
-        }
-        done
-    } else {
-        0usize
-    };
-    match alphabet {
-        Alphabet::Standard => unsafe { decode_blocks_tail::<false>(input, output, block, blocks) },
-        Alphabet::UrlSafe => unsafe { decode_blocks_tail::<true>(input, output, block, blocks) },
+    let prefix = input.len() & !31;
+    if prefix == 0 {
+        return Ok(0);
     }
+    unsafe { decode_any_with(&input[..prefix], output, alphabet, streaming) }?;
+    Ok(prefix)
 }

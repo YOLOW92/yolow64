@@ -5,10 +5,12 @@
 //!   512-bit De Morgan decode/validate (`vpternlogd`), 512-bit `vpermd`+`vpshufb`
 //!   encode, and 128-byte/iter `first_special`.
 //! - **AVX-512 VBMI** (`+ avx512vbmi`, e.g. Ice Lake, Zen 4/5):
-//!   3-op `vpermb`+`vpmultishiftqb`+`vpermb` encode, 5-op `vpermt2b`+`vpternlogd`
-//!   +`vpmaddubsw`+`vpmaddwd`+`vpermb` decode, 4-block `valignd` contiguous
-//!   stores, 64-byte NT streaming with `gcd(48,64)=16` alignment peeling, and
-//!   zero-copy 4-line MIME-76 / PEM-64 decoders.
+//!   3-op `vpermb`+`vpmultishiftqb`+`vpermb` encode (4×2 modulo-scheduled
+//!   software pipelining in L1/L2, 4-block `prefetchw` above L2), 5-op
+//!   `vpermt2b`+`vpternlogd`+`vpmaddubsw`+`vpmaddwd`+`vpermb` decode with
+//!   overlapping 64-byte cached stores and `valignd`-stitched 64-byte NT
+//!   streaming (`gcd(4,64)=4` encode peeling, Bézout `gcd(3,64)=1` decode
+//!   peeling), masked tails, and zero-copy 4-line MIME-76 / PEM-64 decoders.
 //! - **AVX-512 VBMI2** (`+ avx512vbmi2`):
 //!   Branchless 64-byte/iter `vpcompressb` whitespace compaction.
 
@@ -21,9 +23,9 @@ mod whitespace;
 
 #[allow(unused_imports)]
 pub(crate) use decode::{
-    decode_bw_any_with, decode_bw_bulk4, decode_mime_lines_vbmi, decode_vbmi_any_with, decode12,
-    decode16, decode24, decode32, decode44, decode64, decode88, decode128, decode172,
-    validate_bw_bulk, validate_vbmi_bulk,
+    decode_bw_any_with, decode_bw_bulk4, decode_mime_lines_vbmi, decode_vbmi_any_with,
+    decode_vbmi_full, decode12, decode16, decode24, decode32, decode44, decode64, decode88,
+    decode128, decode172, validate_bw_bulk, validate_vbmi_bulk,
 };
 #[allow(unused_imports)]
 pub(crate) use encode::{
@@ -73,8 +75,8 @@ mod tests {
                 let expected = engine.encode(&input[..groups]).into_bytes();
                 let out_len = expected.len();
 
-                // Test BW cached + NT across all 16-byte alignment classes (0, 16, 32, 48) + unaligned (1)
-                for &align in &[0usize, 1, 16, 32, 48] {
+                // Test BW & VBMI cached + NT across 4-byte alignment classes (gcd(4,64)=4) + unaligned (1)
+                for &align in &[0usize, 1, 4, 8, 12, 16, 20, 32, 48, 60] {
                     let mut buf = vec![MaybeUninit::new(0xa5u8); align + out_len + 128];
                     let base = (64 - (buf.as_ptr() as usize % 64)) % 64 + align;
                     let consumed = unsafe {
@@ -91,7 +93,7 @@ mod tests {
                     assert!(raw[..base].iter().all(|&b| b == 0xa5));
                     assert!(raw[base + out_len..].iter().all(|&b| b == 0xa5));
 
-                    if align % 16 == 0 {
+                    if align % 4 == 0 {
                         buf.fill(MaybeUninit::new(0x5au8));
                         let consumed = unsafe {
                             encode_bw_asm_nt(
@@ -160,7 +162,7 @@ mod tests {
                             assert!(raw[..fbase].iter().all(|&b| b == 0xa5));
                             assert!(raw[fbase + full_out..].iter().all(|&b| b == 0xa5));
 
-                            if align % 16 == 0 {
+                            if align % 4 == 0 {
                                 fbuf.fill(MaybeUninit::new(0x5au8));
                                 let written = unsafe {
                                     encode_vbmi_asm_nt(
@@ -300,15 +302,14 @@ mod tests {
                 Alphabet::UrlSafe => b.is_ascii_alphanumeric() || b == b'-' || b == b'_',
             };
 
-            // Roundtrip + canary + alignment classes (including NT + >48 KiB VBMI prefetchw
-            // + >512 KiB BW prefetcht0 crossover boundaries)
+            // Roundtrip + canary + alignment classes (including Bézout NT + >512 KiB L2/L3 crossover)
             for &raw_len in &[192usize, 240, 384, 576, 3072, 6144, 36864, 37056, 393408] {
                 let raw: Vec<u8> = (0..raw_len).map(|i| (i * 41 + 7) as u8).collect();
                 let enc = eng.encode(&raw).into_bytes();
                 assert!(enc.len().is_multiple_of(4));
 
                 for streaming in [false, true] {
-                    for &align in &[0usize, 1, 16, 32, 48] {
+                    for &align in &[0usize, 1, 2, 3, 7, 15, 16, 29, 32, 48, 63] {
                         let mut buf = vec![MaybeUninit::new(0xa5u8); align + raw_len + 128];
                         let base = (64 - (buf.as_ptr() as usize % 64)) % 64 + align;
                         let n = unsafe {

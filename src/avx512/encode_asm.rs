@@ -224,51 +224,75 @@ x86_global_asm!(
     \store_op      %zmm3, (\base_out + 192)(%rsi)
     .endm
 
-    // Encode 8 blocks (384B = 6 contiguous 64B loads -> 512B = 8 contiguous 64B stores).
-    // All 6 loads precede all 8 stores (defeats 4K aliasing & cache-line splits).
-    .macro ENC_VBMI_8 store_op
-    vmovdqu64      0(%rdi), %zmm8
-    vmovdqu64      64(%rdi), %zmm9
-    vmovdqu64      128(%rdi), %zmm10
-    vmovdqu64      192(%rdi), %zmm11
-    vmovdqu64      256(%rdi), %zmm12
-    vmovdqu64      320(%rdi), %zmm13
+    // Modulo-scheduled 4x2 ping-pong 3-load VBMI body (384B -> 512B).
+    // Invariant: zmm8..10 hold raw input [0..192) on entry and next [384..576) on exit.
+    // Preloads the next 3 cache lines into the opposite ZMM bank before storing
+    // the current 4 ZMMs, eliminating L1/L2 set-aliasing and 4K-aliasing stalls.
+    .macro ENC_VBMI_SWPIPE_8 store_op
     vpermb         %zmm8, %zmm16, %zmm0
     vmovdqa64      %zmm19, %zmm1
     vpermi2b       %zmm9, %zmm8, %zmm1
     vmovdqa64      %zmm20, %zmm2
     vpermi2b       %zmm10, %zmm9, %zmm2
     vpermb         %zmm10, %zmm21, %zmm3
+    vmovdqu64      192(%rdi), %zmm11
+    vmovdqu64      256(%rdi), %zmm12
+    vmovdqu64      320(%rdi), %zmm13
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpmultishiftqb %zmm1, %zmm17, %zmm1
+    vpmultishiftqb %zmm2, %zmm17, %zmm2
+    vpmultishiftqb %zmm3, %zmm17, %zmm3
+    vpermb         %zmm18, %zmm0, %zmm0
+    vpermb         %zmm18, %zmm1, %zmm1
+    vpermb         %zmm18, %zmm2, %zmm2
+    vpermb         %zmm18, %zmm3, %zmm3
+    \store_op      %zmm0, 0(%rsi)
+    \store_op      %zmm1, 64(%rsi)
+    \store_op      %zmm2, 128(%rsi)
+    \store_op      %zmm3, 192(%rsi)
     vpermb         %zmm11, %zmm16, %zmm4
     vmovdqa64      %zmm19, %zmm5
     vpermi2b       %zmm12, %zmm11, %zmm5
     vmovdqa64      %zmm20, %zmm6
     vpermi2b       %zmm13, %zmm12, %zmm6
     vpermb         %zmm13, %zmm21, %zmm7
-    vpmultishiftqb %zmm0, %zmm17, %zmm0
-    vpmultishiftqb %zmm1, %zmm17, %zmm1
-    vpmultishiftqb %zmm2, %zmm17, %zmm2
-    vpmultishiftqb %zmm3, %zmm17, %zmm3
+    vmovdqu64      384(%rdi), %zmm8
+    vmovdqu64      448(%rdi), %zmm9
+    vmovdqu64      512(%rdi), %zmm10
     vpmultishiftqb %zmm4, %zmm17, %zmm4
     vpmultishiftqb %zmm5, %zmm17, %zmm5
     vpmultishiftqb %zmm6, %zmm17, %zmm6
     vpmultishiftqb %zmm7, %zmm17, %zmm7
-    vpermb         %zmm18, %zmm0, %zmm0
-    vpermb         %zmm18, %zmm1, %zmm1
-    vpermb         %zmm18, %zmm2, %zmm2
-    vpermb         %zmm18, %zmm3, %zmm3
     vpermb         %zmm18, %zmm4, %zmm4
     vpermb         %zmm18, %zmm5, %zmm5
     vpermb         %zmm18, %zmm6, %zmm6
     vpermb         %zmm18, %zmm7, %zmm7
-    \store_op      %zmm0, 0(%rsi)
-    \store_op      %zmm1, 64(%rsi)
-    \store_op      %zmm2, 128(%rsi)
-    \store_op      %zmm3, 192(%rsi)
     \store_op      %zmm4, 256(%rsi)
     \store_op      %zmm5, 320(%rsi)
     \store_op      %zmm6, 384(%rsi)
     \store_op      %zmm7, 448(%rsi)
+    .endm
+
+    // Drain preloaded 3-load group currently live in zmm8..10 -> 4x64B stores.
+    .macro ENC_VBMI_DRAIN_4 store_op
+    vpermb         %zmm8, %zmm16, %zmm0
+    vmovdqa64      %zmm19, %zmm1
+    vpermi2b       %zmm9, %zmm8, %zmm1
+    vmovdqa64      %zmm20, %zmm2
+    vpermi2b       %zmm10, %zmm9, %zmm2
+    vpermb         %zmm10, %zmm21, %zmm3
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpmultishiftqb %zmm1, %zmm17, %zmm1
+    vpmultishiftqb %zmm2, %zmm17, %zmm2
+    vpmultishiftqb %zmm3, %zmm17, %zmm3
+    vpermb         %zmm18, %zmm0, %zmm0
+    vpermb         %zmm18, %zmm1, %zmm1
+    vpermb         %zmm18, %zmm2, %zmm2
+    vpermb         %zmm18, %zmm3, %zmm3
+    \store_op      %zmm0, 0(%rsi)
+    \store_op      %zmm1, 64(%rsi)
+    \store_op      %zmm2, 128(%rsi)
+    \store_op      %zmm3, 192(%rsi)
     .endm
 
     // Encode trailing 1..47 input bytes at (%rdi) into (%rsi) with optional
@@ -330,18 +354,12 @@ x86_global_asm!(
     mov %r10, %r8                        // r8 = dst_orig
     LOAD_VBMI_ENC_CONSTS
 
-    cmp $384, %rdx
-    jb .Lev_rem4
-
-    // Write-intent prefetch (prefetchw on dst ONLY) once working set exits L1d
-    // (> 48 KiB raw => > 112 KiB WS). RFO Asymmetry Law: Zen 5's hardware stream
-    // prefetcher already saturates the sequential read stream (software prefetcht0
-    // on src competes for L1d MABs), whereas the 4-line/iter write stream needs
-    // RFO ownership pre-acquired from L2/L3. Using 4-block ENC_VBMI_4 avoids
-    // bursting 8 simultaneous RFOs into the store queue.
-    cmp $49152, %rdx
-    jbe .Lev_loop8_nopf_entry
-    sub $1728, %rdx
+    // Write-intent prefetch (4x prefetchw at +2048 on dst ONLY, matching Zen 5's
+    // L3 latency & L1d MAB budget) once working set exits 1 MiB L2 (> 384 KiB raw).
+    // Below 384 KiB, modulo-scheduled 4x2 ping-pong stays prefetch-free at 75-145 GB/s.
+    cmp $393216, %rdx
+    jbe .Lev_swpipe_entry
+    sub $2304, %rdx
     .p2align 5
 .Lev_loop4_pfw:
     prefetchw 2048(%rsi)
@@ -353,20 +371,34 @@ x86_global_asm!(
     add $256, %rsi
     sub $192, %rdx
     ja .Lev_loop4_pfw
-    add $1728, %rdx
+    add $2304, %rdx
 
-.Lev_loop8_nopf_entry:
-    cmp $384, %rdx
+.Lev_swpipe_entry:
+    // Need >= 576 bytes (384B loop body + 192B drain) to enter the modulo-scheduled
+    // 4x2 ping-pong loop without reading past src+len.
+    cmp $576, %rdx
     jb .Lev_rem4
-    sub $384, %rdx
+
+    // Pipeline prologue: preload first 3 cache lines [0..192) into zmm8..10.
+    vmovdqu64      0(%rdi), %zmm8
+    vmovdqu64      64(%rdi), %zmm9
+    vmovdqu64      128(%rdi), %zmm10
+
+    sub $576, %rdx
     .p2align 5
 .Lev_loop8_nopf:
-    ENC_VBMI_8 vmovdqu64
+    ENC_VBMI_SWPIPE_8 vmovdqu64
     add $384, %rdi
     add $512, %rsi
     sub $384, %rdx
     jae .Lev_loop8_nopf
-    add $384, %rdx
+    add $576, %rdx
+
+.Lev_drain:
+    ENC_VBMI_DRAIN_4 vmovdqu64
+    add $192, %rdi
+    add $256, %rsi
+    sub $192, %rdx
 
 .Lev_rem4:
     cmp $192, %rdx
@@ -375,6 +407,7 @@ x86_global_asm!(
     add $192, %rdi
     add $256, %rsi
     sub $192, %rdx
+    jmp .Lev_rem4
 
 .Lev_rem2:
     cmp $112, %rdx
@@ -430,7 +463,7 @@ x86_global_asm!(
 
     // =========================================================================
     // Streaming (64B aligned vmovntdq %zmm) AVX-512 VBMI encoder
-    // Precondition: len >= 48, dst % 16 == 0.
+    // Precondition: len >= 48, dst % 4 == 0 (gcd(4, 64) = 4 peels 4..60B out).
     // Args: rdi = src, rsi = dst, rdx = len, rcx = params, r8 = padding (0/1)
     // Returns: rax = exact encoded bytes written
     // =========================================================================
@@ -441,31 +474,35 @@ x86_global_asm!(
     movabs $0x0000ffffffffffff, %rax
     kmovq          %rax, %k1
 
-    // Align dst to 64 bytes via masked store of 16, 32, or 48 bytes.
+    // Align dst to 64 bytes via masked store of 4, 8, ..., 60 bytes (<= 45B in).
     mov %rsi, %r11
     neg %r11
-    and $63, %r11                        // r11 = peel_out in (0, 16, 32, 48)
+    and $63, %r11                        // r11 = peel_out in (0, 4, 8, ..., 60)
     jz .Levnt_aligned
     vmovdqu8       0(%rdi), %zmm0{{%k1}}{{z}}
     vpermb         %zmm0, %zmm16, %zmm0
     vpmultishiftqb %zmm0, %zmm17, %zmm0
     vpermb         %zmm18, %zmm0, %zmm0
     mov $1, %rax
-    mov %r11, %rcx                       // cl = peel_out (16, 32, or 48)
+    mov %r11, %rcx                       // cl = peel_out (4..=60)
     shl %cl, %rax
     dec %rax
     kmovq          %rax, %k2
     vmovdqu8       %zmm0, 0(%rsi){{%k2}}
     mov %r11, %r10
     shr $2, %r10                         // peel_groups = peel_out / 4
-    lea (%r10, %r10, 2), %r10            // peel_in = peel_groups * 3
+    lea (%r10, %r10, 2), %r10            // peel_in = peel_groups * 3 (<= 45 <= 48)
     add %r10, %rdi
     add %r11, %rsi
     sub %r10, %rdx
 
 .Levnt_aligned:
-    cmp $384, %rdx
+    cmp $576, %rdx
     jb .Levnt_rem4
+
+    vmovdqu64      0(%rdi), %zmm8
+    vmovdqu64      64(%rdi), %zmm9
+    vmovdqu64      128(%rdi), %zmm10
 
     cmp $8576, %rdx
     jbe .Levnt_loop8_nopf_entry
@@ -478,7 +515,7 @@ x86_global_asm!(
     prefetcht0 8384(%rdi)
     prefetcht0 8448(%rdi)
     prefetcht0 8512(%rdi)
-    ENC_VBMI_8 vmovntdq
+    ENC_VBMI_SWPIPE_8 vmovntdq
     add $384, %rdi
     add $512, %rsi
     sub $384, %rdx
@@ -486,17 +523,23 @@ x86_global_asm!(
     add $8576, %rdx
 
 .Levnt_loop8_nopf_entry:
-    cmp $384, %rdx
-    jb .Levnt_rem4
-    sub $384, %rdx
+    cmp $576, %rdx
+    jb .Levnt_drain
+    sub $576, %rdx
     .p2align 5
 .Levnt_loop8_nopf:
-    ENC_VBMI_8 vmovntdq
+    ENC_VBMI_SWPIPE_8 vmovntdq
     add $384, %rdi
     add $512, %rsi
     sub $384, %rdx
     jae .Levnt_loop8_nopf
-    add $384, %rdx
+    add $576, %rdx
+
+.Levnt_drain:
+    ENC_VBMI_DRAIN_4 vmovntdq
+    add $192, %rdi
+    add $256, %rsi
+    sub $192, %rdx
 
 .Levnt_rem4:
     cmp $192, %rdx
@@ -505,6 +548,7 @@ x86_global_asm!(
     add $192, %rdi
     add $256, %rsi
     sub $192, %rdx
+    jmp .Levnt_rem4
 
 .Levnt_rem1:
     cmp $64, %rdx
