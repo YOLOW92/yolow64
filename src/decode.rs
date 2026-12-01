@@ -1210,7 +1210,9 @@ impl Codec {
                 return Ok(n);
             }
         }
-        let mut buf = [MaybeUninit::<u8>::uninit(); 512];
+        #[repr(align(64))]
+        struct Stage512([MaybeUninit<u8>; 512]);
+        let mut stage = Stage512([MaybeUninit::<u8>::uninit(); 512]);
         let scalar_filter = |dst: &mut [MaybeUninit<u8>]| {
             let mut used = 0;
             for &byte in input {
@@ -1227,22 +1229,22 @@ impl Codec {
             if simd >= X86Simd::Avx512Vbmi2 {
                 // SAFETY: runtime detection guarantees AVX-512 VBMI2, and the
                 // staging buffer is large enough for the entire input.
-                unsafe { avx512::filter_whitespace_vbmi2(input, &mut buf) }.1
+                unsafe { avx512::filter_whitespace_vbmi2(input, &mut stage.0) }.1
             } else if simd >= X86Simd::Avx2 {
                 // SAFETY: runtime detection guarantees AVX2, and the staging
                 // buffer is large enough for the entire input.
-                unsafe { avx2::filter_whitespace(input, &mut buf) }.1
+                unsafe { avx2::filter_whitespace(input, &mut stage.0) }.1
             } else {
-                scalar_filter(&mut buf)
+                scalar_filter(&mut stage.0)
             }
         } else {
-            scalar_filter(&mut buf)
+            scalar_filter(&mut stage.0)
         };
         #[cfg(not(target_arch = "x86_64"))]
-        let used = scalar_filter(&mut buf);
+        let used = scalar_filter(&mut stage.0);
         // SAFETY: every element in the prefix was initialized by the loop;
         // the caller restricts input length to the size of the buffer.
-        let filled = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), used) };
+        let filled = unsafe { std::slice::from_raw_parts(stage.0.as_ptr().cast::<u8>(), used) };
         let strict = Codec {
             ignore_whitespace: false,
             ..self

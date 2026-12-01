@@ -5,12 +5,16 @@
 //!   512-bit De Morgan decode/validate (`vpternlogd`), 512-bit `vpermd`+`vpshufb`
 //!   encode, and 128-byte/iter `first_special`.
 //! - **AVX-512 VBMI** (`+ avx512vbmi`, e.g. Ice Lake, Zen 4/5):
-//!   3-op `vpermb`+`vpmultishiftqb`+`vpermb` encode (4×2 modulo-scheduled
-//!   software pipelining in L1/L2, 4-block `prefetchw` above L2), 5-op
-//!   `vpermt2b`+`vpternlogd`+`vpmaddubsw`+`vpmaddwd`+`vpermb` decode with
-//!   overlapping 64-byte cached stores and `valignd`-stitched 64-byte NT
+//!   3-op `vpermb`+`vpmultishiftqb`+`vpermb` encode (3-constant medium fast
+//!   path, single-block L1d-writeback Store-Queue pacing band, 4×2
+//!   modulo-scheduled L1/L2 software pipelining, and 4-block `prefetchw +2048`
+//!   in the L3 RFO window), 5-op `vpermt2b`+`vpternlogd`+`vpmaddubsw`+`vpmaddwd`
+//!   +`vpermb` decode with `vmovdqa32 {%k5/%k6/%k7}` 3×64B contiguous
+//!   interleaved stores (eliminating 4K page-split ROB stalls), 4×2 L1d/L2
+//!   overlapping loop with contiguous drain, `vmovdqa32`-stitched 64-byte NT
 //!   streaming (`gcd(4,64)=4` encode peeling, Bézout `gcd(3,64)=1` decode
-//!   peeling), masked tails, and zero-copy 4-line MIME-76 / PEM-64 decoders.
+//!   peeling), zero-masked-memory-op short/tail kernels, and zero-copy 4-line
+//!   MIME-76 / PEM-64 decoders.
 //! - **AVX-512 VBMI2** (`+ avx512vbmi2`):
 //!   Branchless 64-byte/iter `vpcompressb` whitespace compaction.
 
@@ -52,13 +56,14 @@ mod tests {
         }
         let has_vbmi = std::is_x86_feature_detected!("avx512vbmi");
 
-        let max_len = 1_573_057usize;
+        let max_len = 6_291_650usize;
         let input: Vec<u8> = (0..max_len).map(|i| (i * 73 + 19) as u8).collect();
         let lengths = [
             48usize, 49, 50, 51, 63, 64, 65, 95, 96, 97, 111, 112, 113, 191, 192, 193, 207, 208,
             209, 383, 384, 385, 399, 400, 401, 575, 576, 577, 783, 784, 785, 4096, 8575, 8576,
-            8577, 16384, 32768, 32769, 49151, 49152, 49153, 49154, 49155, 49344, 49345, 393_216,
-            393_217, 524_288, 524_289, 1_572_864, 1_572_865, 1_573_056,
+            8577, 16384, 20_480, 20_481, 20_528, 32768, 32769, 49151, 49152, 49153, 163_840,
+            163_841, 393_216, 655_360, 655_361, 655_552, 1_572_864, 6_291_456, 6_291_457,
+            6_291_648,
         ];
 
         for (alphabet, engine) in [
@@ -303,9 +308,11 @@ mod tests {
                 Alphabet::UrlSafe => b.is_ascii_alphanumeric() || b == b'-' || b == b'_',
             };
 
-            // Roundtrip + canary + alignment classes (including Bézout NT + >512 KiB & >2 MiB L2/L3 crossovers)
+            // Roundtrip + canary + alignment classes across every regime crossover
+            // (8/9 groups, 112/113 groups, 853/854 groups, 3413/3414 groups, 32768/32769 groups + Bézout NT)
             for &raw_len in &[
-                192usize, 240, 384, 576, 3072, 6144, 36864, 37056, 393408, 1_573_056,
+                192usize, 240, 384, 576, 768, 1536, 1728, 1920, 2112, 2304, 2496, 2688, 3072, 6144,
+                21_504, 21_696, 36864, 163_776, 163_968, 655_296, 655_488, 6_291_456, 6_291_648,
             ] {
                 let raw: Vec<u8> = (0..raw_len).map(|i| (i * 41 + 7) as u8).collect();
                 let enc = eng.encode(&raw).into_bytes();
@@ -393,6 +400,116 @@ mod tests {
                             assert_eq!(vbmi_res, Err(pos), "vbmi invalid byte={byte} pos={pos}");
                             assert!(!val_ok, "vbmi validate invalid byte={byte} pos={pos}");
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vbmi_full_padded_tails_and_encode_masked_tails_exact_with_canaries() {
+        let has_vbmi = std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("avx512vbmi");
+        if !has_vbmi {
+            return;
+        }
+        // Exhaustively sweep all 1..=47 byte remainder widths across:
+        // - 0 groups (48..=96 raw)
+        // - 1..2 groups interleaved contiguous (192..=260 raw)
+        // - 12..13 groups crossover (2304..=2560 raw)
+        let mut raw_lens: Vec<usize> = (48..=96).collect();
+        raw_lens.extend(192..=260);
+        raw_lens.extend(2304..=2560);
+        for (alphabet, eng, nopad_eng) in [
+            (
+                Alphabet::Standard,
+                &base64::engine::general_purpose::STANDARD,
+                &base64::engine::general_purpose::STANDARD_NO_PAD,
+            ),
+            (
+                Alphabet::UrlSafe,
+                &base64::engine::general_purpose::URL_SAFE,
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            ),
+        ] {
+            for &raw_len in &raw_lens {
+                let raw: Vec<u8> = (0..raw_len).map(|i| (i * 67 + 23) as u8).collect();
+                for (padding, e) in [(true, eng), (false, nopad_eng)] {
+                    let expected = e.encode(&raw).into_bytes();
+                    let mut ebuf = vec![MaybeUninit::new(0xa5u8); expected.len() + 128];
+                    let written = unsafe {
+                        encode_vbmi_asm(&raw, &mut ebuf[64..64 + expected.len()], alphabet, padding)
+                    };
+                    assert_eq!(written, expected.len());
+                    let got = unsafe {
+                        std::slice::from_raw_parts(ebuf.as_ptr().cast::<u8>(), ebuf.len())
+                    };
+                    assert_eq!(
+                        &got[64..64 + expected.len()],
+                        expected.as_slice(),
+                        "enc tail raw_len={raw_len} pad={padding}"
+                    );
+                    assert!(got[..64].iter().all(|&b| b == 0xa5));
+                    assert!(got[64 + expected.len()..].iter().all(|&b| b == 0xa5));
+                }
+
+                let enc = eng.encode(&raw).into_bytes();
+                let pad_mode = if enc[enc.len() - 1] != b'=' {
+                    0
+                } else if enc[enc.len() - 2] != b'=' {
+                    1
+                } else {
+                    2
+                };
+                let mut dbuf = vec![MaybeUninit::new(0x5au8); raw_len + 128];
+                let n = unsafe {
+                    decode_vbmi_full(&enc, &mut dbuf[64..64 + raw_len], alphabet, false, pad_mode)
+                }
+                .unwrap();
+                assert_eq!(n, raw_len);
+                let got =
+                    unsafe { std::slice::from_raw_parts(dbuf.as_ptr().cast::<u8>(), dbuf.len()) };
+                assert_eq!(
+                    &got[64..64 + raw_len],
+                    raw.as_slice(),
+                    "dec tail raw_len={raw_len} pad_mode={pad_mode}"
+                );
+                assert!(got[..64].iter().all(|&b| b == 0x5a));
+                assert!(got[64 + raw_len..].iter().all(|&b| b == 0x5a));
+
+                // Non-zero trailing padding bits must return InvalidPadding.
+                if pad_mode > 0 {
+                    let mut bad_pad = enc.clone();
+                    let idx = bad_pad.len() - pad_mode - 1;
+                    // Flip bit 0 of the sextet before '=' (always a padding bit).
+                    bad_pad[idx] = if bad_pad[idx] == b'B' { b'A' } else { b'B' };
+                    // Ensure the flipped char actually has a non-zero trailing bit.
+                    let val = match bad_pad[idx] {
+                        b'A'..=b'Z' => bad_pad[idx] - b'A',
+                        b'a'..=b'z' => bad_pad[idx] - b'a' + 26,
+                        b'0'..=b'9' => bad_pad[idx] - b'0' + 52,
+                        b'+' | b'-' => 62,
+                        b'/' | b'_' => 63,
+                        _ => unreachable!(),
+                    };
+                    let mask = if pad_mode == 2 { 0x0f } else { 0x03 };
+                    if val & mask != 0 {
+                        let res = unsafe {
+                            decode_vbmi_full(
+                                &bad_pad,
+                                &mut dbuf[64..64 + raw_len],
+                                alphabet,
+                                false,
+                                pad_mode,
+                            )
+                        };
+                        assert_eq!(
+                            res,
+                            Err(crate::Error::InvalidPadding),
+                            "bad trailing bits raw_len={raw_len} pad_mode={pad_mode}"
+                        );
                     }
                 }
             }

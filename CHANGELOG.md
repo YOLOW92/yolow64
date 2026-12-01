@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.5.2 — 2026-12-01
+
+Complete root-cause elimination of AMD EPYC Zen 5 AVX-512 4 KiB page-boundary stalls, L1d writeback Store-Queue bottlenecks, and L3 `prefetchw` regressions across all VBMI short, medium, bulk, NT-peel, MIME-76, and whitespace paths.
+
+### AVX-512 VBMI Zen 5 Microarchitectural Fixes (`src/avx512/`, `src/decode.rs`)
+
+- **Eliminated all masked memory loads/stores & overlapping cross-page stores across every VBMI path (`decode_vbmi_asm.rs`, `encode_asm.rs`, `decode.rs`, `encode.rs`, `whitespace.rs`)**:
+  - Hardware PMU (`perf stat`) analysis on AMD EPYC Zen 5 revealed two severe microarchitectural cliffs: (1) any masked store (`vmovdqu8 %xmm/%ymm/%zmm, mem{%k}`) or overlapping unaligned store crossing a 4 KiB page boundary onto a mapped page triggers a **~24–49 cycle ROB-drain (`retq`) stall** (causing `768 B` decode in v0.5.1 to collapse from `2.96×` to `1.21×` `base64-turbo`, and short kernels to drop 4×–6× at page boundaries); (2) any masked load or masked store whose vector footprint touches an **untouched/unmapped** next page (`mmap` file ends, demand-zero buffers, guard pages) incurs a **~750-cycle fault-suppression microcode assist** (`16 KiB` encode fell from `141 GB/s` to `46.8 GB/s`).
+  - Rewrote all 9 short VBMI decoders (`decode12..decode172`), all 9 short VBMI encoders (`encode_8..encode_128`) + `encode_up_to_48`, bulk tails (`ENC_VBMI_TAIL_MASKED` / `.Ldv_pad_final` with zero-extra-`vpermb` shift fusion into `shuf0` / `pack_lo48` and exact power-of-2 unmasked stores), `yolow64_encode_vbmi_nt` peel/tail, `MIME76_VBMI_4LINES` / `MIME76_VBMI_1LINE`, and `first_special` / `filter_whitespace_vbmi2` to use **zero masked memory loads or stores** and contiguous non-overlapping writes.
+  - 64-byte aligned the `Stage512` stack scratch buffer in `decode_whitespace_short` (`src/decode.rs`).
+- **`vmovdqa32 {%k5/%k6/%k7}` contiguous 3×64 B decode packing & L1d/L3 regime tuning (`decode_vbmi_asm.rs`, `encode_asm.rs`)**:
+  - Replaced `valignd` / memory-mask stitching in `DEC_VBMI_4_CONTIG`, `DEC_VBMI_4_INTER`, `DEC_VBMI_DRAIN_4_CONTIG`, and `PEM64_VBMI_4LINES` with 16-bit dword merge-masking `vmovdqa32 {%k5/%k6/%k7}` (cutting `DecodeVbmiParams` by 192 B and eliminating shuffle-port contention).
+  - Routed `<= 1536 B` decode (`1..=8` groups) to batched `DEC_VBMI_4_CONTIG`, `21–160 KiB` decode (`113..=853` groups) to interleaved `DEC_VBMI_4_INTER`, and `20–160 KiB` encode to a Store-Queue-paced loop with separated `vmovdqu64` + `vpermb` (10× lower `store_queue_rsrc_stall` than fused memory-operand `vpermb`).
+  - Restored `prefetchw +2048 B` across Zen 5's L3 RFO window (`640 KiB–6 MiB` raw, prefetch-free above `6 MiB`).
+
+### Measured Impact on AMD EPYC Zen 5 (3-process medians vs v0.5.1)
+
+- **768 B decode**: `29.5 → 74.7 GB/s` (**+153%**, `1.21× → 2.93×` `base64-turbo`).
+- **1536 B decode**: `70.2 → 92.5 GB/s` (**+32%**, `1.86× → 2.28×` `base64-turbo`).
+- **64 KiB decode / encode**: `71.9 → 90.6 GB/s` (**+26%**, `0.91× → 1.11×` `base64-turbo`) / `72.3 → 79.4 GB/s` (**+10%**, `1.03×` `base64-turbo`).
+- **1 MiB encode / decode**: `46.1 → 51.9 GB/s` (`1.22×` turbo) / `46.5 → 50.9 GB/s` (`1.17×` turbo).
+- **4 MiB encode**: `35.1 → 41.4 GB/s` (**+18%**, `1.21×` turbo, `1.38×` `simdutf`).
+- **Short inputs (8–128 B)**: encode **`1.89–2.61 ns`** (`48 B` `1.89 ns`), decode **`2.41–3.70 ns`** (`12 B` `2.41 ns`, `24 B` `2.53 ns`, `96 B` `2.65 ns`) — #1 in all 18/18 sizes with zero 4 KiB page-crossing cliffs.
+- **CRLF MIME-76 decode**: `256 B` **`11.5 GB/s`** (now #1 over `simdutf`), `64 KiB` **`58.3 GB/s`** (`2.93×` `simdutf`) — #1 in all 5/5 sizes.
+- **Untouched-next-page cliff (`mmap`/fresh allocations)**: `16 KiB` encode jumped from `46.8` to **`141.1 GB/s`** (+201%) in isolated page-boundary probes.
+
+### Verification
+
+- Expanded `tests/scalar.rs` (`guard_page_no_oob_reads_or_writes`) backing buffers from 3 MiB to **9 MiB** with `PROT_NONE` guard pages covering every new regime boundary (`8/9`, `112/113`, `853/854`, `3413/3414`, `32768/32769` groups and `20 KiB / 160 KiB / 640 KiB / 6 MiB` encode boundaries), plus exhaustive `1..=47` padded/masked-tail canary tests in `src/avx512/mod.rs`.
+- Verified **60 / 60 tests** natively on both Intel i7-10700 (AVX2) and AMD EPYC Zen 5 (AVX-512 VBMI/VBMI2), `cargo clippy --all-targets --all-features -- -D warnings` clean, and cross-compile verified on `aarch64-apple-darwin` and `x86_64-pc-windows-gnu`.
+
 ## 0.5.1 — 2026-12-01
 
 Critical AArch64 NEON bug fix, cross-API / cross-tier error parity and parallel-pool hardening, plus Zen 5 AVX-512 medium-encode and L3 contiguous-store decode improvements.

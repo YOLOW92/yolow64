@@ -26,12 +26,12 @@ pub(super) struct DecodeVbmiParams {
     tbl_hi: [u8; 64],      // offset 64:  ASCII 64..127 (0x80 = invalid)
     pair: [u8; 64],        // offset 128: 32× [0x40, 0x01]
     quad: [u8; 64],        // offset 192: 16× [0x00, 0x10, 0x01, 0x00]
-    pack_lo48: [u8; 64],   // offset 256: 48 decoded bytes at [0..48]
-    pack_g0: [u8; 64],     // offset 320: 48 decoded bytes at [16..64]
-    pack_g1: [u8; 64],     // offset 384: B1[0..16] at [0..16], B1[16..48] at [32..64]
-    pack_g2: [u8; 64],     // offset 448: B2[0..32] at [0..32], B2[32..48] at [48..64]
+    pack_lo48: [u8; 64],   // offset 256: B0[0..48] at [0..48] (also single-block pack)
+    pack_b3: [u8; 64],     // offset 320: B3[0..48] at [16..64]
+    pack_b1: [u8; 64],     // offset 384: B1[16..48] at [0..32], B1[0..16] at [48..64]
+    pack_b2: [u8; 64],     // offset 448: B2[32..48] at [0..16], B2[0..32] at [32..64]
     pack_lane12: [u8; 64], // offset 512: 4×12 bytes at [0..12, 16..28, 32..44, 48..60]
-    all_a: [u8; 64],       // offset 576: [b'A'; 64] for masked tail padding
+    all_a: [u8; 64],       // offset 576: [b'A'; 64] for padded tail merge
 }
 
 const fn make_vbmi_decode_params(url: bool) -> DecodeVbmiParams {
@@ -85,34 +85,34 @@ const fn make_vbmi_decode_params(url: bool) -> DecodeVbmiParams {
         g += 1;
     }
 
-    let mut pack_g0 = [0u8; 64];
+    let mut pack_b3 = [0u8; 64];
     let mut k = 0;
     while k < 48 {
-        pack_g0[16 + k] = pack_lo48[k];
+        pack_b3[16 + k] = pack_lo48[k];
         k += 1;
     }
 
-    let mut pack_g1 = [0u8; 64];
-    let mut k = 0;
-    while k < 16 {
-        pack_g1[k] = pack_lo48[k];
-        k += 1;
-    }
+    let mut pack_b1 = [0u8; 64];
     let mut k = 0;
     while k < 32 {
-        pack_g1[32 + k] = pack_lo48[16 + k];
-        k += 1;
-    }
-
-    let mut pack_g2 = [0u8; 64];
-    let mut k = 0;
-    while k < 32 {
-        pack_g2[k] = pack_lo48[k];
+        pack_b1[k] = pack_lo48[16 + k];
         k += 1;
     }
     let mut k = 0;
     while k < 16 {
-        pack_g2[48 + k] = pack_lo48[32 + k];
+        pack_b1[48 + k] = pack_lo48[k];
+        k += 1;
+    }
+
+    let mut pack_b2 = [0u8; 64];
+    let mut k = 0;
+    while k < 16 {
+        pack_b2[k] = pack_lo48[32 + k];
+        k += 1;
+    }
+    let mut k = 0;
+    while k < 32 {
+        pack_b2[32 + k] = pack_lo48[k];
         k += 1;
     }
 
@@ -134,9 +134,9 @@ const fn make_vbmi_decode_params(url: bool) -> DecodeVbmiParams {
         pair,
         quad,
         pack_lo48,
-        pack_g0,
-        pack_g1,
-        pack_g2,
+        pack_b3,
+        pack_b1,
+        pack_b2,
         pack_lane12,
         all_a: [b'A'; 64],
     }
@@ -147,8 +147,10 @@ pub(super) static URL_VBMI_DEC_PARAMS: DecodeVbmiParams = make_vbmi_decode_param
 
 unsafe extern "sysv64" {
     /// Decode `len` Base64 bytes (`len >= 64`, `len % 4 == 0`) in a single
-    /// AVX-512 VBMI call using modulo-scheduled 4×2 ping-pong overlapping
-    /// stores (zero `valignd` permute bottleneck, zero trailing output spill).
+    /// AVX-512 VBMI call using page-split-free `vmovdqa32 {%k}` contiguous
+    /// 3×64B stores (medium / L1d-writeback / L3 RFO regimes), 4×2
+    /// modulo-scheduled L1/L2 overlapping loop with contiguous drain, and
+    /// zero-masked-memory-op padded/unpadded tails (zero trailing spill).
     /// - `pad_mode == 0`: unpadded (`len / 4 * 3` bytes)
     /// - `pad_mode == 1`: ends in `[^=]=` (`len / 4 * 3 - 1` bytes)
     /// - `pad_mode == 2`: ends in `==` (`len / 4 * 3 - 2` bytes)
@@ -207,10 +209,22 @@ x86_global_asm!(
     // AVX-512 VBMI Decode constants
     //   zmm16 = tbl_lo     zmm17 = tbl_hi
     //   zmm18 = pair       zmm19 = quad
-    //   zmm20 = pack_lo48 (also pack_g3)
-    //   zmm21 = pack_g0    zmm22 = pack_g1    zmm23 = pack_g2
-    //   zmm31 = error accumulator (MSB of any byte set iff any invalid byte)
+    //   zmm20 = pack_lo48 (B0[0..48] at [0..48])
+    //   zmm21 = pack_b3   (B3[0..48] at [16..64])
+    //   zmm22 = pack_b1   (B1[16..48] at [0..32], B1[0..16] at [48..64])
+    //   zmm23 = pack_b2   (B2[32..48] at [0..16], B2[0..32] at [32..64])
+    //   k5 = 0xf000 (top 16B), k6 = 0xff00 (top 32B), k7 = 0xfff0 (top 48B)
+    //   zmm30/31 = dual error accumulators (MSB set iff any invalid byte)
     // =========================================================================
+    .macro LOAD_VBMI_STITCH_MASKS
+    mov    $0xf000, %eax
+    kmovw  %eax, %k5
+    mov    $0xff00, %eax
+    kmovw  %eax, %k6
+    mov    $0xfff0, %eax
+    kmovw  %eax, %k7
+    .endm
+
     .macro LOAD_VBMI_DEC_CONSTS
     vmovdqa64  0(%rcx), %zmm16
     vmovdqa64  64(%rcx), %zmm17
@@ -220,13 +234,14 @@ x86_global_asm!(
     vmovdqa64  320(%rcx), %zmm21
     vmovdqa64  384(%rcx), %zmm22
     vmovdqa64  448(%rcx), %zmm23
+    LOAD_VBMI_STITCH_MASKS
     vpxord     %zmm30, %zmm30, %zmm30
     vpxord     %zmm31, %zmm31, %zmm31
     .endm
 
     // Decode 4×64B = 256B -> 192B = 3 contiguous 64-byte stores (ZERO spill!).
-    // All 4 loads precede all 3 stores (defeats 4K aliasing & cache-line splits).
-    // Dual error accumulators (zmm30, zmm31) halve the dependency chain depth.
+    // Uses 16-bit dword merge-masking `vmovdqa32` with k5/k6/k7 (zero valignd
+    // shuffle contention, zero extra ZMM mask loads) to stitch B0..B3.
     .macro DEC_VBMI_4_CONTIG store_op
     vmovdqu64   0(%rdi), %zmm0
     vmovdqu64   64(%rdi), %zmm1
@@ -252,28 +267,71 @@ x86_global_asm!(
     vpmaddwd    %zmm19, %zmm5, %zmm5
     vpmaddwd    %zmm19, %zmm6, %zmm6
     vpmaddwd    %zmm19, %zmm7, %zmm7
-    vpermb      %zmm4, %zmm21, %zmm4
+    vpermb      %zmm4, %zmm20, %zmm4
     vpermb      %zmm5, %zmm22, %zmm5
     vpermb      %zmm6, %zmm23, %zmm6
-    vpermb      %zmm7, %zmm20, %zmm7
-    valignd     $4, %zmm4, %zmm5, %zmm0
-    valignd     $8, %zmm5, %zmm6, %zmm1
-    valignd     $12, %zmm6, %zmm7, %zmm2
-    \store_op   %zmm0, 0(%rsi)
-    \store_op   %zmm1, 64(%rsi)
-    \store_op   %zmm2, 128(%rsi)
+    vpermb      %zmm7, %zmm21, %zmm7
+    vmovdqa32   %zmm5, %zmm4{{%k5}}
+    vmovdqa32   %zmm6, %zmm5{{%k6}}
+    vmovdqa32   %zmm7, %zmm6{{%k7}}
+    \store_op   %zmm4, 0(%rsi)
+    \store_op   %zmm5, 64(%rsi)
+    \store_op   %zmm6, 128(%rsi)
     .endm
 
-    // Decode a single 64B block -> 48B via masked store (k1 = 0x0000_ffff_ffff_ffff).
-    .macro DEC_VBMI_1_MASKED in_off, out_off
-    vmovdqu64   \in_off(%rdi), %zmm0
+    // Interleaved 4×64B -> 3×64B contiguous cached stores (ZERO spill, ZERO
+    // 4K page-split ROB drain stalls, paces Store Queue drain at 21-160 KiB).
+    .macro DEC_VBMI_4_INTER
+    vmovdqu64   0(%rdi), %zmm0
+    vmovdqu64   64(%rdi), %zmm1
     vmovdqa64   %zmm16, %zmm4
+    vmovdqa64   %zmm16, %zmm5
     vpermt2b    %zmm17, %zmm0, %zmm4
-    vpternlogd  $0xfe, %zmm0, %zmm4, %zmm31
+    vpermt2b    %zmm17, %zmm1, %zmm5
+    vpternlogd  $0xfe, %zmm0, %zmm4, %zmm30
+    vpternlogd  $0xfe, %zmm1, %zmm5, %zmm31
     vpmaddubsw  %zmm18, %zmm4, %zmm4
+    vpmaddubsw  %zmm18, %zmm5, %zmm5
     vpmaddwd    %zmm19, %zmm4, %zmm4
+    vpmaddwd    %zmm19, %zmm5, %zmm5
     vpermb      %zmm4, %zmm20, %zmm4
-    vmovdqu8    %zmm4, \out_off(%rsi){{%k1}}
+    vpermb      %zmm5, %zmm22, %zmm5
+    vmovdqa32   %zmm5, %zmm4{{%k5}}
+    vmovdqu64   %zmm4, 0(%rsi)
+
+    vmovdqu64   128(%rdi), %zmm2
+    vmovdqa64   %zmm16, %zmm6
+    vpermt2b    %zmm17, %zmm2, %zmm6
+    vpternlogd  $0xfe, %zmm2, %zmm6, %zmm30
+    vpmaddubsw  %zmm18, %zmm6, %zmm6
+    vpmaddwd    %zmm19, %zmm6, %zmm6
+    vpermb      %zmm6, %zmm23, %zmm6
+    vmovdqa32   %zmm6, %zmm5{{%k6}}
+    vmovdqu64   %zmm5, 64(%rsi)
+
+    vmovdqu64   192(%rdi), %zmm3
+    vmovdqa64   %zmm16, %zmm7
+    vpermt2b    %zmm17, %zmm3, %zmm7
+    vpternlogd  $0xfe, %zmm3, %zmm7, %zmm31
+    vpmaddubsw  %zmm18, %zmm7, %zmm7
+    vpmaddwd    %zmm19, %zmm7, %zmm7
+    vpermb      %zmm7, %zmm21, %zmm7
+    vmovdqa32   %zmm7, %zmm6{{%k7}}
+    vmovdqu64   %zmm6, 128(%rsi)
+    .endm
+
+    // Decode a single 64B block -> exact 48B via 32B+16B unmasked stores
+    // (zero 64B masked-store overhang across 4K page boundaries, zero k1 setup).
+    .macro DEC_VBMI_1_EXACT in_off, out_off
+    vmovdqu64     \in_off(%rdi), %zmm0
+    vmovdqa64     %zmm16, %zmm4
+    vpermt2b      %zmm17, %zmm0, %zmm4
+    vpternlogd    $0xfe, %zmm0, %zmm4, %zmm31
+    vpmaddubsw    %zmm18, %zmm4, %zmm4
+    vpmaddwd      %zmm19, %zmm4, %zmm4
+    vpermb        %zmm4, %zmm20, %zmm4
+    vmovdqu       %ymm4, \out_off(%rsi)
+    vextracti32x4 $2, %zmm4, (\out_off + 32)(%rsi)
     .endm
 
     // Modulo-scheduled 4x2 ping-pong overlapping body (512B -> 384B, ZERO valignd!).
@@ -379,8 +437,9 @@ x86_global_asm!(
     vmovdqu64   %zmm7, 144(%rsi)
     .endm
 
-    // Compute and store 4 preloaded blocks in zmm0..3 -> 192B exact (0 spill via k1).
-    .macro DEC_VBMI_DRAIN_4_EXACT
+    // Compute and store 4 preloaded blocks in zmm0..3 -> 192B exact via 3×64B
+    // contiguous vmovdqa32 k5/k6/k7 blends (zero masked store, zero 4K overhang).
+    .macro DEC_VBMI_DRAIN_4_CONTIG
     vmovdqa64   %zmm16, %zmm4
     vmovdqa64   %zmm16, %zmm5
     vmovdqa64   %zmm16, %zmm6
@@ -402,20 +461,24 @@ x86_global_asm!(
     vpmaddwd    %zmm19, %zmm6, %zmm6
     vpmaddwd    %zmm19, %zmm7, %zmm7
     vpermb      %zmm4, %zmm20, %zmm4
-    vpermb      %zmm5, %zmm20, %zmm5
-    vpermb      %zmm6, %zmm20, %zmm6
-    vpermb      %zmm7, %zmm20, %zmm7
+    vpermb      %zmm5, %zmm22, %zmm5
+    vpermb      %zmm6, %zmm23, %zmm6
+    vpermb      %zmm7, %zmm21, %zmm7
+    vmovdqa32   %zmm5, %zmm4{{%k5}}
+    vmovdqa32   %zmm6, %zmm5{{%k6}}
+    vmovdqa32   %zmm7, %zmm6{{%k7}}
     vmovdqu64   %zmm4, 0(%rsi)
-    vmovdqu64   %zmm5, 48(%rsi)
-    vmovdqu64   %zmm6, 96(%rsi)
-    vmovdqu8    %zmm7, 144(%rsi){{%k1}}
+    vmovdqu64   %zmm5, 64(%rsi)
+    vmovdqu64   %zmm6, 128(%rsi)
     .endm
 
     // =========================================================================
     // Unified cached AVX-512 VBMI decoder (`len >= 64`, `len % 4 == 0`)
-    // Modulo-scheduled 4x2 ping-pong overlapping loop (zero valignd) + unified
-    // `<256B` remainder + optional `=` / `==` masked padded tail with in-register
-    // trailing-bit validation (vptestmb). Zero trailing output spill.
+    // Page-split-free 3×64B contiguous stores (`vmovdqa32` with k5/k6/k7) for
+    // medium (<= 2 KiB enc / <= 1536 B raw), L1d-writeback SQ band (21..160 KiB
+    // raw), and L3/DRAM (> 640 KiB raw, with +2048B `prefetchw` in 640 KiB..6 MiB),
+    // plus 4×2 modulo-scheduled overlapping loop in L1d/L2 steady-state with
+    // contiguous final drain and zero-masked-memory-op tails.
     // Args: rdi = src, rsi = dst, rdx = len, rcx = params, r8 = pad_mode (0/1/2)
     // Returns: -1 = ok, -2 = invalid byte, -3 = invalid trailing padding bits
     // =========================================================================
@@ -428,8 +491,6 @@ x86_global_asm!(
     vmovdqa64  256(%rcx), %zmm20
     vpxord     %zmm30, %zmm30, %zmm30
     vpxord     %zmm31, %zmm31, %zmm31
-    movabs $0x0000ffffffffffff, %rax
-    kmovq  %rax, %k1                     // 48-byte exact mask
 
     test %r10, %r10
     jz .Ldv_body
@@ -438,20 +499,52 @@ x86_global_asm!(
     mov %rdx, %r8
     shr $8, %r8                          // r8 = groups = body_len / 256
     and $255, %rdx                       // rdx = rem_bytes = body_len % 256 (0..252)
-    // Once working set exits Zen 5's 1 MiB L2 (> 512 KiB encoded = 2048 groups),
-    // switch from overlapping stores to 3x64B contiguous non-splitting stores
-    // (`DEC_VBMI_4_CONTIG`, eliminating split-line Store Queue stalls on L3 RFO
-    // misses):
-    // - 512 KiB..2 MiB encoded: +4096B write-intent `prefetchw` (L2-exit RFO window)
-    // - > 2 MiB encoded:        pure contiguous stores with no software prefetch
-    //   so hardware L2 stream prefetchers avoid STLB/MAB contention on large buffers.
-    cmp $2048, %r8
-    jbe .Ldv_swpipe_check
+    test %r8, %r8
+    jz .Ldv_tail_dispatch
+
+    // Load contiguous-blend tables (pack_b3, pack_b1, pack_b2) and k5..k7 masks.
     vmovdqa64  320(%rcx), %zmm21
     vmovdqa64  384(%rcx), %zmm22
     vmovdqa64  448(%rcx), %zmm23
-    cmp $8192, %r8
-    jbe .Ldv_pfw4k_entry
+    LOAD_VBMI_STITCH_MASKS
+
+    // Memory-hierarchy & page-split-aware regime selection:
+    // - 1..=8 groups (<= 2 KiB enc / <= 1536 B raw, incl. 192B..1536B):
+    //   batched 4-load `DEC_VBMI_4_CONTIG` maximizes L1d ILP while eliminating
+    //   4K page-split ROB drain stalls (`retq`).
+    // - 9..=112 groups (2.25..28 KiB enc, L1d-resident 2..16 KiB raw):
+    //   modulo-scheduled 4×2 overlapping loop + contiguous final drain.
+    // - 113..=853 groups (28..213 KiB enc, 21..160 KiB raw L1d-writeback SQ
+    //   pacing band): prefetch-free contiguous interleaved stores (85-89 GB/s).
+    // - 854..=3413 groups (213..853 KiB enc, 160..640 KiB raw L2 steady-state):
+    //   modulo-scheduled 4×2 overlapping loop (95-100 GB/s at 256 KiB).
+    // - 3414..=32768 groups (853 KiB..8 MiB enc, 640 KiB..6 MiB raw L3 RFO
+    //   window): batched 4-load `DEC_VBMI_4_CONTIG` + 3× `prefetchw +2048`.
+    // - > 32768 groups (> 8 MiB enc, DRAM-bound if cached): prefetch-free
+    //   `DEC_VBMI_4_CONTIG`.
+    cmp $8, %r8
+    jbe .Ldv_contig_nopf_loop
+    cmp $112, %r8
+    jbe .Ldv_swpipe_entry
+    cmp $853, %r8
+    jbe .Ldv_inter_loop
+    cmp $3413, %r8
+    jbe .Ldv_swpipe_entry
+    cmp $32768, %r8
+    ja .Ldv_contig_nopf_loop
+
+    sub $12, %r8
+    .p2align 5
+.Ldv_pfw2k_loop:
+    prefetchw  2048(%rsi)
+    prefetchw  2112(%rsi)
+    prefetchw  2176(%rsi)
+    DEC_VBMI_4_CONTIG vmovdqu64
+    add $256, %rdi
+    add $192, %rsi
+    dec %r8
+    jnz .Ldv_pfw2k_loop
+    mov $12, %r8
     .p2align 5
 .Ldv_contig_nopf_loop:
     DEC_VBMI_4_CONTIG vmovdqu64
@@ -460,25 +553,18 @@ x86_global_asm!(
     dec %r8
     jnz .Ldv_contig_nopf_loop
     jmp .Ldv_tail_dispatch
-.Ldv_pfw4k_entry:
-    sub $24, %r8
+
     .p2align 5
-.Ldv_pfw4k_loop:
-    prefetchw  4096(%rsi)
-    prefetchw  4160(%rsi)
-    prefetchw  4224(%rsi)
-    DEC_VBMI_4_CONTIG vmovdqu64
+.Ldv_inter_loop:
+    DEC_VBMI_4_INTER
     add $256, %rdi
     add $192, %rsi
     dec %r8
-    jnz .Ldv_pfw4k_loop
-    mov $24, %r8
+    jnz .Ldv_inter_loop
+    jmp .Ldv_tail_dispatch
 
-.Ldv_swpipe_check:
-    cmp $3, %r8
-    jb .Ldv_rem_groups
-
-    // Pipeline prologue: preload first 4 blocks [0..256) into zmm0..3.
+.Ldv_swpipe_entry:
+    // r8 in 9..=112 or 854..=3413: preload first 4 blocks [0..256) into zmm0..3.
     vmovdqu64 0(%rdi), %zmm0
     vmovdqu64 64(%rdi), %zmm1
     vmovdqu64 128(%rdi), %zmm2
@@ -486,7 +572,7 @@ x86_global_asm!(
 
     lea -1(%r8), %r9
     mov %r9, %r8
-    shr $1, %r9                          // r9 = swpipe 8-block pairs (>= 1)
+    shr $1, %r9                          // r9 = swpipe 8-block pairs (>= 4)
     and $1, %r8                          // r8 = extra 256B group after drain (0 or 1)
     .p2align 5
 .Ldv_nopf_loop:
@@ -502,28 +588,12 @@ x86_global_asm!(
     DEC_VBMI_DRAIN_4_SPILL
     add $256, %rdi
     add $192, %rsi
-    jmp .Ldv_rem_groups
+    DEC_VBMI_4_INTER
+    add $256, %rdi
+    add $192, %rsi
+    jmp .Ldv_tail_dispatch
 .Ldv_drain_exact:
-    DEC_VBMI_DRAIN_4_EXACT
-    add $256, %rdi
-    add $192, %rsi
-
-.Ldv_rem_groups:
-    test %r8, %r8
-    jz .Ldv_tail_dispatch
-.Ldv_rem_group_loop:
-    vmovdqu64 0(%rdi), %zmm0
-    vmovdqu64 64(%rdi), %zmm1
-    vmovdqu64 128(%rdi), %zmm2
-    vmovdqu64 192(%rdi), %zmm3
-    dec %r8
-    jz .Ldv_rem_group_exact
-    DEC_VBMI_DRAIN_4_SPILL
-    add $256, %rdi
-    add $192, %rsi
-    jmp .Ldv_rem_group_loop
-.Ldv_rem_group_exact:
-    DEC_VBMI_DRAIN_4_EXACT
+    DEC_VBMI_DRAIN_4_CONTIG
     add $256, %rdi
     add $192, %rsi
 
@@ -537,7 +607,7 @@ x86_global_asm!(
     cmp $64, %rdx
     jb .Ldv_overlap
 .Ldv_rem64_loop:
-    DEC_VBMI_1_MASKED 0, 0
+    DEC_VBMI_1_EXACT 0, 0
     add $64, %rdi
     add $48, %rsi
     sub $64, %rdx
@@ -552,7 +622,7 @@ x86_global_asm!(
     shr $2, %rax
     lea (%rax, %rax, 2), %rax
     add %rax, %rsi
-    DEC_VBMI_1_MASKED -64, -48
+    DEC_VBMI_1_EXACT -64, -48
     jmp .Ldv_check
 
     // --- Padded remainder (`rdx + 64` in 64..316, ends in `=` or `==`) ---
@@ -561,28 +631,40 @@ x86_global_asm!(
 .Ldv_pad_rem64:
     cmp $64, %rdx
     jbe .Ldv_pad_final
-    DEC_VBMI_1_MASKED 0, 0
+    DEC_VBMI_1_EXACT 0, 0
     add $64, %rdi
     add $48, %rsi
     sub $64, %rdx
     jmp .Ldv_pad_rem64
 
 .Ldv_pad_final:
-    // rdx in 4..=64 (mult of 4), r10 in (1, 2). Load all_a BEFORE clobbering rcx!
-    vmovdqa64  576(%rcx), %zmm0
-    mov %rdx, %rcx
-    sub %r10, %rcx                       // cl = valid_chars = rdx - pad_mode (2..=63)
-    mov $1, %rax
-    shl %cl, %rax
-    dec %rax
-    kmovq %rax, %k2                      // in_mask = (1 << valid_chars) - 1
-    vmovdqu8    0(%rdi), %zmm0{{%k2}}
+    // rdx in 4..=64 (mult of 4), r10 in (1, 2). Total input len >= 64 guarantees
+    // (rdi + rdx - 64) >= src_orig. Because `start = 64 - rdx` is a multiple of 4,
+    // every quartet in `raw[len-64..len]` is already 4-byte aligned: merge lanes
+    // `[start..64-pad_mode)` into `all_a` in 1 cycle and fuse `+start` directly
+    // into `pack_lo48` (`zmm20`) in parallel with decode (zero masked load, zero
+    // extra vpermb latency, zero 750c fault-suppression assist!).
+    vmovdqa64  576(%rcx), %zmm0          // all_a ('A' * 64)
+    lea        -64(%rdi, %rdx, 1), %r8
+    vmovdqu64  0(%r8), %zmm1             // raw[len-64 .. len]
+    mov        %r10, %rcx                // cl = pad_mode (1 or 2)
+    mov        $-1, %rax
+    shr        %cl, %rax                 // bits 0..(64 - pad_mode)
+    mov        $64, %ecx
+    sub        %edx, %ecx                // cl = start = 64 - rdx (0..=60, mult of 4)
+    mov        $-1, %r8
+    shl        %cl, %r8                  // bits start..64
+    and        %r8, %rax                 // bits start..(64 - pad_mode)
+    kmovq      %rax, %k2
+    vmovdqu8    %zmm1, %zmm0{{%k2}}
+    vpbroadcastb %ecx, %zmm2
+    vpaddb      %zmm20, %zmm2, %zmm2     // shifted pack_lo48 (fused, off critical path)
     vmovdqa64   %zmm16, %zmm4
     vpermt2b    %zmm17, %zmm0, %zmm4
     vpternlogd  $0xfe, %zmm0, %zmm4, %zmm31
     vpmaddubsw  %zmm18, %zmm4, %zmm4
     vpmaddwd    %zmm19, %zmm4, %zmm4
-    vpermb      %zmm4, %zmm20, %zmm4
+    vpermb      %zmm4, %zmm2, %zmm4
 
     // Check alphabet errors BEFORE trailing-bit check (exact RFC 4648 priority).
     vpord    %zmm30, %zmm31, %zmm31
@@ -602,9 +684,46 @@ x86_global_asm!(
     vptestmb %zmm4, %zmm4, %k3{{%k4}}
     kortestq %k3, %k3
     jnz .Ldv_err_pad
-    dec %rax                             // rax = (1 << out_bytes) - 1
-    kmovq %rax, %k2
-    vmovdqu8 %zmm4, 0(%rsi){{%k2}}
+    // Exact unmasked power-of-2 stores (32/16/8/4/2/1): zero masked stores ->
+    // zero 24c mapped / 750c unmapped 4 KiB page-cross penalties on Zen 5.
+    test $32, %cl
+    jz .Ldv_pst_16
+    vmovdqu %ymm4, 0(%rsi)
+    add $32, %rsi
+    vextracti32x4 $2, %zmm4, %xmm4       // bytes 32..48 (remaining <= 15)
+    jmp .Ldv_pst_8
+.Ldv_pst_16:
+    test $16, %cl
+    jz .Ldv_pst_8
+    vmovdqu %xmm4, 0(%rsi)
+    add $16, %rsi
+    vextracti128 $1, %ymm4, %xmm4        // bytes 16..32
+.Ldv_pst_8:
+    test $8, %cl
+    jz .Ldv_pst_4
+    vmovq %xmm4, 0(%rsi)
+    add $8, %rsi
+    vpsrldq $8, %xmm4, %xmm4
+.Ldv_pst_4:
+    test $4, %cl
+    jz .Ldv_pst_2
+    vmovd %xmm4, 0(%rsi)
+    add $4, %rsi
+    vpsrldq $4, %xmm4, %xmm4
+.Ldv_pst_2:
+    test $3, %cl
+    jz .Ldv_pst_done
+    vmovd %xmm4, %eax
+    test $2, %cl
+    jz .Ldv_pst_1
+    movw %ax, 0(%rsi)
+    add $2, %rsi
+    shr $16, %eax
+.Ldv_pst_1:
+    test $1, %cl
+    jz .Ldv_pst_done
+    movb %al, 0(%rsi)
+.Ldv_pst_done:
     mov $-1, %rax
     vzeroupper
     ret
@@ -757,42 +876,48 @@ x86_global_asm!(
     vpermb      %zmm5, %zmm20, %zmm5
     vpermb      %zmm6, %zmm20, %zmm6
     vpermb      %zmm7, %zmm20, %zmm7
-    vmovdqu64   %zmm4, 0(%rsi)
-    vmovdqu64   %zmm5, 57(%rsi)
-    vmovdqu64   %zmm6, 114(%rsi)
-    vmovdqu8    %zmm7, 171(%rsi){{%k1}}
 
-    // Fuse all four overlapping 16B tails [60..76) into ONE ZMM!
+    // Fuse all four overlapping 16B tails [60..76) into ONE ZMM (zmm8)!
     vmovdqu         (0 * \stride + 60)(%rdi), %xmm0
     vinserti32x4    $1, (1 * \stride + 60)(%rdi), %zmm0, %zmm0
     vinserti32x4    $2, (2 * \stride + 60)(%rdi), %zmm0, %zmm0
     vinserti32x4    $3, (3 * \stride + 60)(%rdi), %zmm0, %zmm0
-    vmovdqa64       %zmm16, %zmm4
-    vpermt2b        %zmm17, %zmm0, %zmm4
-    vpternlogd      $0xfe, %zmm0, %zmm4, %zmm31
-    vpmaddubsw      %zmm18, %zmm4, %zmm4
-    vpmaddwd        %zmm19, %zmm4, %zmm4
-    vpermb          %zmm4, %zmm24, %zmm4      // pack_lane12: 4×12B at lane starts
-    vmovdqu8        %xmm4, 45(%rsi){{%k2}}
-    vextracti32x4   $1, %zmm4, %xmm5
-    vmovdqu8        %xmm5, 102(%rsi){{%k2}}
-    vextracti32x4   $2, %zmm4, %xmm6
-    vmovdqu8        %xmm6, 159(%rsi){{%k2}}
-    vextracti32x4   $3, %zmm4, %xmm7
-    vmovdqu8        %xmm7, 216(%rsi){{%k2}}
+    vmovdqa64       %zmm16, %zmm8
+    vpermt2b        %zmm17, %zmm0, %zmm8
+    vpternlogd      $0xfe, %zmm0, %zmm8, %zmm31
+    vpmaddubsw      %zmm18, %zmm8, %zmm8
+    vpmaddwd        %zmm19, %zmm8, %zmm8
+    vpermb          %zmm8, %zmm24, %zmm8      // pack_lane12: 4×12B at lane starts
+
+    // Monotonic unmasked stores: lines 0..2 use 16B tail stores whose 4B spill
+    // is immediately overwritten by the next line's head; line 3 uses exact
+    // 32B+16B head and 8B+4B tail for zero spill and zero masked stores!
+    vmovdqu64       %zmm4, 0(%rsi)
+    vmovdqu         %xmm8, 45(%rsi)
+    vmovdqu64       %zmm5, 57(%rsi)
+    vextracti32x4   $1, %zmm8, 102(%rsi)
+    vmovdqu64       %zmm6, 114(%rsi)
+    vextracti32x4   $2, %zmm8, 159(%rsi)
+    vmovdqu         %ymm7, 171(%rsi)
+    vextracti32x4   $2, %zmm7, 203(%rsi)
+    vextracti32x4   $3, %zmm8, %xmm9
+    vmovq           %xmm9, 216(%rsi)
+    vpextrd         $2, %xmm9, 224(%rsi)
     .endm
 
     .macro MIME76_VBMI_1LINE
-    DEC_VBMI_1_MASKED 0, 0
+    DEC_VBMI_1_EXACT 0, 0
     vmovdqa64   %zmm25, %zmm0            // pre-fill upper 48B with 'A'
-    vmovdqu8    60(%rdi), %zmm0{{%k3}}   // merge low 16B tail
+    vmovdqu     60(%rdi), %xmm1          // exact 16B unmasked tail load
+    vmovdqa32   %zmm1, %zmm0{{%k3}}      // merge low 16B into all_a (k3 = 0x000f)
     vmovdqa64   %zmm16, %zmm4
     vpermt2b    %zmm17, %zmm0, %zmm4
     vpternlogd  $0xfe, %zmm0, %zmm4, %zmm31
     vpmaddubsw  %zmm18, %zmm4, %zmm4
     vpmaddwd    %zmm19, %zmm4, %zmm4
     vpermb      %zmm4, %zmm20, %zmm4
-    vmovdqu8    %xmm4, 45(%rsi){{%k2}}
+    vmovq       %xmm4, 45(%rsi)
+    vpextrd     $2, %xmm4, 53(%rsi)
     .endm
 
     YOLOW_FN yolow64_decode_mime76_vbmi
@@ -807,12 +932,8 @@ x86_global_asm!(
     vmovdqa64  512(%rcx), %zmm24         // pack_lane12
     vmovdqa64  576(%rcx), %zmm25         // all_a
     vpxord     %zmm31, %zmm31, %zmm31
-    movabs $0x0000ffffffffffff, %rax
-    kmovq  %rax, %k1                     // 48-byte mask
-    mov    $0x0fff, %eax
-    kmovw  %eax, %k2                     // 12-byte mask
-    mov    $0xffff, %eax
-    kmovw  %eax, %k3                     // 16-byte mask
+    mov    $0x000f, %eax
+    kmovw  %eax, %k3                     // 4-dword (16B) lane-0 merge mask
 
     test %r8, %r8
     jz .Lm76v_lf_check
@@ -899,7 +1020,7 @@ x86_global_asm!(
 
     // =========================================================================
     // Single-pass zero-copy AVX-512 VBMI PEM-64 decoder (64 chars + EOL -> 48B)
-    // 4-line loop uses exact 3x64B contiguous valignd stores (zero spill!).
+    // 4-line loop uses exact 3x64B contiguous vmovdqa32 k5/k6/k7 stores (zero spill!).
     // Args: rdi = src, rsi = dst, rdx = max_lines, rcx = params, r8 = crlf
     // =========================================================================
     .macro PEM64_VBMI_4LINES stride
@@ -927,16 +1048,16 @@ x86_global_asm!(
     vpmaddwd    %zmm19, %zmm5, %zmm5
     vpmaddwd    %zmm19, %zmm6, %zmm6
     vpmaddwd    %zmm19, %zmm7, %zmm7
-    vpermb      %zmm4, %zmm21, %zmm4
+    vpermb      %zmm4, %zmm20, %zmm4
     vpermb      %zmm5, %zmm22, %zmm5
     vpermb      %zmm6, %zmm23, %zmm6
-    vpermb      %zmm7, %zmm20, %zmm7
-    valignd     $4, %zmm4, %zmm5, %zmm0
-    valignd     $8, %zmm5, %zmm6, %zmm1
-    valignd     $12, %zmm6, %zmm7, %zmm2
-    vmovdqu64   %zmm0, 0(%rsi)
-    vmovdqu64   %zmm1, 64(%rsi)
-    vmovdqu64   %zmm2, 128(%rsi)
+    vpermb      %zmm7, %zmm21, %zmm7
+    vmovdqa32   %zmm5, %zmm4{{%k5}}
+    vmovdqa32   %zmm6, %zmm5{{%k6}}
+    vmovdqa32   %zmm7, %zmm6{{%k7}}
+    vmovdqu64   %zmm4, 0(%rsi)
+    vmovdqu64   %zmm5, 64(%rsi)
+    vmovdqu64   %zmm6, 128(%rsi)
     .endm
 
     YOLOW_FN yolow64_decode_pem64_vbmi
@@ -944,8 +1065,6 @@ x86_global_asm!(
     test %rdx, %rdx
     jz .Lp64v_ret
     LOAD_VBMI_DEC_CONSTS
-    movabs $0x0000ffffffffffff, %rax
-    kmovq  %rax, %k1
 
     test %r8, %r8
     jz .Lp64v_lf_check
@@ -975,7 +1094,7 @@ x86_global_asm!(
 .Lp64v_crlf_1:
     cmpw $0x0a0d, 64(%rdi)
     jne .Lp64v_done
-    DEC_VBMI_1_MASKED 0, 0
+    DEC_VBMI_1_EXACT 0, 0
     add $66, %rdi
     add $48, %rsi
     inc %r9
@@ -1009,7 +1128,7 @@ x86_global_asm!(
 .Lp64v_lf_1:
     cmpb $0x0a, 64(%rdi)
     jne .Lp64v_done
-    DEC_VBMI_1_MASKED 0, 0
+    DEC_VBMI_1_EXACT 0, 0
     add $65, %rdi
     add $48, %rsi
     inc %r9

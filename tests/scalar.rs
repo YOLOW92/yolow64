@@ -1050,16 +1050,20 @@ fn guard_page_no_oob_reads_or_writes() {
         }
     }
 
-    let mut in_guard = GuardedBuf::new(3 * 1024 * 1024);
-    let mut out_guard = GuardedBuf::new(3 * 1024 * 1024);
+    let mut in_guard = GuardedBuf::new(9 * 1024 * 1024);
+    let mut out_guard = GuardedBuf::new(9 * 1024 * 1024);
 
-    // Exhaustive small sizes plus 4 KiB / 8 KiB streaming, 48 KiB, 384 KiB, 512 KiB,
-    // and 1.5 MiB / 2 MiB two-tier AVX-512 prefetchw boundaries.
+    // Exhaustive small sizes plus every AVX2 / AVX-512 VBMI regime crossover
+    // (8/9, 112/113, 853/854, 3413/3414, 32768/32769 decode groups and
+    // 20 KiB / 160 KiB / 640 KiB / 6 MiB encode thresholds) + pad_mode 0/1/2.
     let sizes: Vec<usize> = (0..=260)
         .chain([
-            511, 512, 513, 575, 576, 577, 4095, 4096, 4097, 4100, 4119, 4120, 8192, 36864, 37056,
-            49151, 49152, 49153, 49344, 393_215, 393_216, 393_217, 393_408, 524_288, 524_289,
-            1_572_864, 1_572_865, 1_573_056,
+            511, 512, 513, 575, 576, 577, 767, 768, 769, 1535, 1536, 1537, 2047, 2048, 2049, 2303,
+            2304, 2305, 2495, 2496, 2497, 4095, 4096, 4097, 4100, 4119, 4120, 8192, 20_479, 20_480,
+            20_481, 20_527, 20_528, 21_503, 21_504, 21_505, 21_696, 36864, 37056, 49151, 49152,
+            49153, 49344, 163_775, 163_776, 163_839, 163_840, 163_841, 163_968, 393_215, 393_216,
+            393_217, 393_408, 524_288, 524_289, 655_295, 655_296, 655_360, 655_361, 655_488,
+            655_552, 1_572_864, 1_572_865, 1_573_056,
         ])
         .collect();
 
@@ -1122,6 +1126,26 @@ fn guard_page_no_oob_reads_or_writes() {
                 );
                 assert_eq!(out_u_dec, raw.as_slice());
             }
+        }
+
+        // 6 MiB encode / 32768-group decode crossover flush against trailing guard page.
+        let big_codec = Codec {
+            alphabet,
+            padding: alphabet == Alphabet::Standard,
+            ignore_whitespace: false,
+        };
+        for &len in &[6_291_455usize, 6_291_456, 6_291_457, 6_291_648] {
+            let raw: Vec<u8> = (0..len).map(|i| (i * 59 + 11) as u8).collect();
+            let enc_len = big_codec.encoded_len(len).unwrap();
+            let in_slice = in_guard.end_aligned_mut(len);
+            in_slice.copy_from_slice(&raw);
+            let out_slice = out_guard.end_aligned_mut(enc_len);
+            assert_eq!(big_codec.encode(in_slice, out_slice), Ok(enc_len));
+            let enc_in = in_guard.end_aligned_mut(enc_len);
+            enc_in.copy_from_slice(out_slice);
+            let dec_out = out_guard.end_aligned_mut(len);
+            assert_eq!(big_codec.decode(enc_in, dec_out), Ok(len));
+            assert_eq!(dec_out, raw.as_slice());
         }
 
         // MIME-76 & PEM-64 CRLF/LF guard-page check (including > 256-line prefetch loop).

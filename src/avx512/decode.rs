@@ -64,6 +64,58 @@ const PACK_LO48: Align64 = Align64({
     out
 });
 
+// B1[16..48] at [0..32], B1[0..16] at [48..64] (also puts decode88 pad-check byte B1[16] at [0]).
+const PACK_B1: Align64 = Align64({
+    let mut out = [0u8; 64];
+    let mut k = 0;
+    while k < 32 {
+        out[k] = PACK_LO48.0[16 + k];
+        k += 1;
+    }
+    let mut k = 0;
+    while k < 16 {
+        out[48 + k] = PACK_LO48.0[k];
+        k += 1;
+    }
+    out
+});
+
+// B2[32..48] at [0..16] (puts decode172 pad-check byte B2[32] at [0]), B2[0..32] at [32..64].
+const PACK_B2: Align64 = Align64({
+    let mut out = [0u8; 64];
+    let mut k = 0;
+    while k < 16 {
+        out[k] = PACK_LO48.0[32 + k];
+        k += 1;
+    }
+    let mut k = 0;
+    while k < 32 {
+        out[32 + k] = PACK_LO48.0[k];
+        k += 1;
+    }
+    out
+});
+
+const SHIFT_40: Align64 = Align64({
+    let mut out = [0u8; 64];
+    let mut k = 0;
+    while k < 64 {
+        out[k] = ((40 + k) & 63) as u8;
+        k += 1;
+    }
+    out
+});
+
+const SHIFT_20: Align64 = Align64({
+    let mut out = [0u8; 64];
+    let mut k = 0;
+    while k < 64 {
+        out[k] = ((20 + k) & 63) as u8;
+        k += 1;
+    }
+    out
+});
+
 #[cold]
 #[inline(never)]
 fn short_error(input: &[u8], offset: usize) -> crate::Error {
@@ -512,7 +564,62 @@ pub(crate) unsafe fn decode_bw_any_with(
 
 // =============================================================================
 // Straight-line AVX-512 VBMI short decoders (12..=172 chars)
+// All loads and stores are exact-width unmasked operations (zero 64B masked
+// ZMM overhang across 4 KiB page boundaries -> zero 24c/750c Zen 5 stalls).
 // =============================================================================
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn load_11_padded_a(src: *const u8) -> __m512i {
+    let all_a = _mm512_set1_epi8(b'A' as i8);
+    // SAFETY: caller guarantees `src` is readable for 12 bytes (byte 11 is '=').
+    let (lo, hi32) = unsafe {
+        (
+            _mm_loadl_epi64(src.cast()),
+            (src.add(8) as *const u32).read_unaligned().to_le(),
+        )
+    };
+    let hi_a = (hi32 & 0x00ff_ffff) | ((b'A' as u32) << 24);
+    let x = _mm_insert_epi32::<2>(lo, hi_a as i32);
+    let x = _mm_insert_epi32::<3>(x, 0x4141_4141u32 as i32);
+    _mm512_inserti32x4::<0>(all_a, x)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn load_22_padded_aa(src: *const u8) -> __m512i {
+    let all_a = _mm512_set1_epi8(b'A' as i8);
+    // SAFETY: caller guarantees `src` is readable for 24 bytes (bytes 22..24 are "==").
+    let (lo, hi64) = unsafe {
+        (
+            _mm_loadu_si128(src.cast()),
+            (src.add(16) as *const u64).read_unaligned().to_le(),
+        )
+    };
+    let hi_a = (hi64 & 0x0000_ffff_ffff_ffff) | 0x4141_0000_0000_0000u64;
+    let hi_x = _mm_set_epi64x(0x4141_4141_4141_4141u64 as i64, hi_a as i64);
+    let y = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi_x);
+    _mm512_inserti64x4::<0>(all_a, y)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn load_43_padded_a(src: *const u8) -> __m512i {
+    let all_a = _mm512_set1_epi8(b'A' as i8);
+    // SAFETY: caller guarantees `src` is readable for 44 bytes (byte 43 is '=').
+    let (y, lo, hi32) = unsafe {
+        (
+            _mm256_loadu_si256(src.cast()),
+            _mm_loadl_epi64(src.add(32).cast()),
+            (src.add(40) as *const u32).read_unaligned().to_le(),
+        )
+    };
+    let hi_a = (hi32 & 0x00ff_ffff) | ((b'A' as u32) << 24);
+    let x2 = _mm_insert_epi32::<2>(lo, hi_a as i32);
+    let x2 = _mm_insert_epi32::<3>(x2, 0x4141_4141u32 as i32);
+    let z = _mm512_inserti64x4::<0>(all_a, y);
+    _mm512_inserti32x4::<2>(z, x2)
+}
 
 /// Decode 12 padded chars (`input[11] == '=' && input[10] != '='`) -> 8 bytes.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
@@ -525,13 +632,7 @@ pub(crate) unsafe fn decode12(
         return Err(crate::Error::OutputTooSmall);
     }
     let (tbl_lo, tbl_hi, pair, quad, pack) = unsafe { vbmi_dec_tables(alphabet) };
-    let bytes = unsafe {
-        _mm512_mask_loadu_epi8(
-            _mm512_set1_epi8(b'A' as i8),
-            0x07ffu64,
-            input.as_ptr().cast(),
-        )
-    };
+    let bytes = unsafe { load_11_padded_a(input.as_ptr()) };
     let (packed, bad) = unsafe { vbmi_decode_vec(bytes, tbl_lo, tbl_hi, pair, quad, pack) };
     let bad_mask = _mm512_movepi8_mask(bad);
     if bad_mask != 0 {
@@ -556,19 +657,19 @@ pub(crate) unsafe fn decode16(
         return Err(crate::Error::OutputTooSmall);
     }
     let (tbl_lo, tbl_hi, pair, quad, pack) = unsafe { vbmi_dec_tables(alphabet) };
-    let bytes = unsafe {
-        _mm512_mask_loadu_epi8(
-            _mm512_set1_epi8(b'A' as i8),
-            0xffffu64,
-            input.as_ptr().cast(),
-        )
-    };
+    let x = unsafe { _mm_loadu_si128(input.as_ptr().cast()) };
+    let bytes = _mm512_inserti32x4::<0>(_mm512_set1_epi8(b'A' as i8), x);
     let (packed, bad) = unsafe { vbmi_decode_vec(bytes, tbl_lo, tbl_hi, pair, quad, pack) };
     let bad_mask = _mm512_movepi8_mask(bad);
     if bad_mask != 0 {
         return Err(short_error(input, bad_mask.trailing_zeros() as usize));
     }
-    unsafe { _mm512_mask_storeu_epi8(output.as_mut_ptr().cast(), 0x0fffu64, packed) };
+    let lo = _mm512_castsi512_si128(packed);
+    let dst = output.as_mut_ptr().cast::<u8>();
+    unsafe {
+        _mm_storel_epi64(dst.cast(), lo);
+        (dst.add(8) as *mut i32).write_unaligned(_mm_extract_epi32::<2>(lo));
+    }
     Ok(12)
 }
 
@@ -583,13 +684,7 @@ pub(crate) unsafe fn decode24(
         return Err(crate::Error::OutputTooSmall);
     }
     let (tbl_lo, tbl_hi, pair, quad, pack) = unsafe { vbmi_dec_tables(alphabet) };
-    let bytes = unsafe {
-        _mm512_mask_loadu_epi8(
-            _mm512_set1_epi8(b'A' as i8),
-            0x003f_ffffu64,
-            input.as_ptr().cast(),
-        )
-    };
+    let bytes = unsafe { load_22_padded_aa(input.as_ptr()) };
     let (packed, bad) = unsafe { vbmi_decode_vec(bytes, tbl_lo, tbl_hi, pair, quad, pack) };
     let bad_mask = _mm512_movepi8_mask(bad);
     if bad_mask != 0 {
@@ -614,19 +709,18 @@ pub(crate) unsafe fn decode32(
         return Err(crate::Error::OutputTooSmall);
     }
     let (tbl_lo, tbl_hi, pair, quad, pack) = unsafe { vbmi_dec_tables(alphabet) };
-    let bytes = unsafe {
-        _mm512_mask_loadu_epi8(
-            _mm512_set1_epi8(b'A' as i8),
-            0xffff_ffffu64,
-            input.as_ptr().cast(),
-        )
-    };
+    let y = unsafe { _mm256_loadu_si256(input.as_ptr().cast()) };
+    let bytes = _mm512_inserti64x4::<0>(_mm512_set1_epi8(b'A' as i8), y);
     let (packed, bad) = unsafe { vbmi_decode_vec(bytes, tbl_lo, tbl_hi, pair, quad, pack) };
     let bad_mask = _mm512_movepi8_mask(bad);
     if bad_mask != 0 {
         return Err(short_error(input, bad_mask.trailing_zeros() as usize));
     }
-    unsafe { _mm512_mask_storeu_epi8(output.as_mut_ptr().cast(), 0x00ff_ffffu64, packed) };
+    let dst = output.as_mut_ptr().cast::<u8>();
+    unsafe {
+        _mm_storeu_si128(dst.cast(), _mm512_castsi512_si128(packed));
+        _mm_storel_epi64(dst.add(16).cast(), _mm512_extracti32x4_epi32::<1>(packed));
+    }
     Ok(24)
 }
 
@@ -641,13 +735,7 @@ pub(crate) unsafe fn decode44(
         return Err(crate::Error::OutputTooSmall);
     }
     let (tbl_lo, tbl_hi, pair, quad, pack) = unsafe { vbmi_dec_tables(alphabet) };
-    let bytes = unsafe {
-        _mm512_mask_loadu_epi8(
-            _mm512_set1_epi8(b'A' as i8),
-            (1u64 << 43) - 1,
-            input.as_ptr().cast(),
-        )
-    };
+    let bytes = unsafe { load_43_padded_a(input.as_ptr()) };
     let (packed, bad) = unsafe { vbmi_decode_vec(bytes, tbl_lo, tbl_hi, pair, quad, pack) };
     let bad_mask = _mm512_movepi8_mask(bad);
     if bad_mask != 0 {
@@ -678,8 +766,10 @@ pub(crate) unsafe fn decode64(
     if bad_mask != 0 {
         return Err(short_error(input, bad_mask.trailing_zeros() as usize));
     }
+    let dst = output.as_mut_ptr().cast::<u8>();
     unsafe {
-        _mm512_mask_storeu_epi8(output.as_mut_ptr().cast(), 0x0000_ffff_ffff_ffffu64, packed);
+        _mm256_storeu_si256(dst.cast(), _mm512_castsi512_si256(packed));
+        _mm_storeu_si128(dst.add(32).cast(), _mm512_extracti32x4_epi32::<2>(packed));
     }
     Ok(48)
 }
@@ -694,17 +784,17 @@ pub(crate) unsafe fn decode88(
     if output.len() < 64 {
         return Err(crate::Error::OutputTooSmall);
     }
-    let (tbl_lo, tbl_hi, pair, quad, pack) = unsafe { vbmi_dec_tables(alphabet) };
-    let b0 = unsafe { _mm512_loadu_si512(input.as_ptr().cast()) };
-    let b1 = unsafe {
-        _mm512_mask_loadu_epi8(
-            _mm512_set1_epi8(b'A' as i8),
-            0x003f_ffffu64,
-            input.as_ptr().add(64).cast(),
-        )
-    };
-    let (p0, bad0) = unsafe { vbmi_decode_vec(b0, tbl_lo, tbl_hi, pair, quad, pack) };
-    let (p1, bad1) = unsafe { vbmi_decode_vec(b1, tbl_lo, tbl_hi, pair, quad, pack) };
+    let (tbl_lo, tbl_hi, pair, quad, pack0) = unsafe { vbmi_dec_tables(alphabet) };
+    let pack1 = unsafe { _mm512_load_si512(PACK_B1.0.as_ptr().cast()) };
+    let shift40 = unsafe { _mm512_load_si512(SHIFT_40.0.as_ptr().cast()) };
+    let src = input.as_ptr();
+    let b0 = unsafe { _mm512_loadu_si512(src.cast()) };
+    // Unmasked 64B load flush against end (`[24..88)`), shifted in-register into `all_a`.
+    let raw1 = unsafe { _mm512_loadu_si512(src.add(24).cast()) };
+    let b1 =
+        _mm512_mask_permutexvar_epi8(_mm512_set1_epi8(b'A' as i8), 0x003f_ffffu64, shift40, raw1);
+    let (p0, bad0) = unsafe { vbmi_decode_vec(b0, tbl_lo, tbl_hi, pair, quad, pack0) };
+    let (p1, bad1) = unsafe { vbmi_decode_vec(b1, tbl_lo, tbl_hi, pair, quad, pack1) };
     let err = _mm512_or_si512(bad0, bad1);
     if _mm512_movepi8_mask(err) != 0 {
         let m0 = _mm512_movepi8_mask(bad0);
@@ -715,15 +805,12 @@ pub(crate) unsafe fn decode88(
         };
         return Err(short_error(input, offset));
     }
-    let lane1 = _mm512_extracti32x4_epi32::<1>(p1);
-    if (_mm_cvtsi128_si32(lane1) & 0xff) != 0 {
+    // PACK_B1 places B1[16] (trailing padding check byte) at byte 0 and B1[0..16] at [48..64].
+    if (_mm_cvtsi128_si32(_mm512_castsi512_si128(p1)) & 0xff) != 0 {
         return Err(crate::Error::InvalidPadding);
     }
-    let dst = output.as_mut_ptr();
-    unsafe {
-        _mm512_mask_storeu_epi8(dst.cast(), 0x0000_ffff_ffff_ffffu64, p0);
-        _mm_storeu_si128(dst.add(48).cast(), _mm512_castsi512_si128(p1));
-    }
+    let merged = _mm512_mask_mov_epi32(p0, 0xf000, p1);
+    unsafe { _mm512_storeu_si512(output.as_mut_ptr().cast(), merged) };
     Ok(64)
 }
 
@@ -737,13 +824,14 @@ pub(crate) unsafe fn decode128(
     if output.len() < 96 {
         return Err(crate::Error::OutputTooSmall);
     }
-    let (tbl_lo, tbl_hi, pair, quad, pack) = unsafe { vbmi_dec_tables(alphabet) };
+    let (tbl_lo, tbl_hi, pair, quad, pack0) = unsafe { vbmi_dec_tables(alphabet) };
+    let pack1 = unsafe { _mm512_load_si512(PACK_B1.0.as_ptr().cast()) };
     let src = input.as_ptr();
     let dst = output.as_mut_ptr();
     let b0 = unsafe { _mm512_loadu_si512(src.cast()) };
     let b1 = unsafe { _mm512_loadu_si512(src.add(64).cast()) };
-    let (p0, bad0) = unsafe { vbmi_decode_vec(b0, tbl_lo, tbl_hi, pair, quad, pack) };
-    let (p1, bad1) = unsafe { vbmi_decode_vec(b1, tbl_lo, tbl_hi, pair, quad, pack) };
+    let (p0, bad0) = unsafe { vbmi_decode_vec(b0, tbl_lo, tbl_hi, pair, quad, pack0) };
+    let (p1, bad1) = unsafe { vbmi_decode_vec(b1, tbl_lo, tbl_hi, pair, quad, pack1) };
     let err = _mm512_or_si512(bad0, bad1);
     if _mm512_movepi8_mask(err) != 0 {
         let m0 = _mm512_movepi8_mask(bad0);
@@ -754,9 +842,11 @@ pub(crate) unsafe fn decode128(
         };
         return Err(short_error(input, offset));
     }
+    // Contiguous 64B + 32B stores (zero overlap, zero masked store).
+    let out0 = _mm512_mask_mov_epi32(p0, 0xf000, p1);
     unsafe {
-        _mm512_storeu_si512(dst.cast(), p0);
-        _mm512_mask_storeu_epi8(dst.add(48).cast(), 0x0000_ffff_ffff_ffffu64, p1);
+        _mm512_storeu_si512(dst.cast(), out0);
+        _mm256_storeu_si256(dst.add(64).cast(), _mm512_castsi512_si256(p1));
     }
     Ok(96)
 }
@@ -771,34 +861,40 @@ pub(crate) unsafe fn decode172(
     if output.len() < 128 {
         return Err(crate::Error::OutputTooSmall);
     }
-    let (tbl_lo, tbl_hi, pair, quad, pack) = unsafe { vbmi_dec_tables(alphabet) };
+    let (tbl_lo, tbl_hi, pair, quad, pack0) = unsafe { vbmi_dec_tables(alphabet) };
+    let pack1 = unsafe { _mm512_load_si512(PACK_B1.0.as_ptr().cast()) };
+    let pack2 = unsafe { _mm512_load_si512(PACK_B2.0.as_ptr().cast()) };
+    let shift20 = unsafe { _mm512_load_si512(SHIFT_20.0.as_ptr().cast()) };
     let src = input.as_ptr();
     let dst = output.as_mut_ptr();
     let b0 = unsafe { _mm512_loadu_si512(src.cast()) };
     let b1 = unsafe { _mm512_loadu_si512(src.add(64).cast()) };
-    let b2 = unsafe {
-        _mm512_mask_loadu_epi8(
-            _mm512_set1_epi8(b'A' as i8),
-            (1u64 << 43) - 1,
-            src.add(128).cast(),
-        )
-    };
-    let (p0, bad0) = unsafe { vbmi_decode_vec(b0, tbl_lo, tbl_hi, pair, quad, pack) };
-    let (p1, bad1) = unsafe { vbmi_decode_vec(b1, tbl_lo, tbl_hi, pair, quad, pack) };
-    let (p2, bad2) = unsafe { vbmi_decode_vec(b2, tbl_lo, tbl_hi, pair, quad, pack) };
+    // Unmasked 64B load flush against end (`[108..172)`), shifted in-register into `all_a`.
+    let raw2 = unsafe { _mm512_loadu_si512(src.add(108).cast()) };
+    let b2 = _mm512_mask_permutexvar_epi8(
+        _mm512_set1_epi8(b'A' as i8),
+        (1u64 << 43) - 1,
+        shift20,
+        raw2,
+    );
+    let (p0, bad0) = unsafe { vbmi_decode_vec(b0, tbl_lo, tbl_hi, pair, quad, pack0) };
+    let (p1, bad1) = unsafe { vbmi_decode_vec(b1, tbl_lo, tbl_hi, pair, quad, pack1) };
+    let (p2, bad2) = unsafe { vbmi_decode_vec(b2, tbl_lo, tbl_hi, pair, quad, pack2) };
     let err = _mm512_ternarylogic_epi32::<0xfe>(bad0, bad1, bad2);
     if _mm512_movepi8_mask(err) != 0 {
         let offset = first_invalid(&input[..171], alphabet);
         return Err(short_error(input, offset));
     }
-    let lane2 = _mm512_extracti32x4_epi32::<2>(p2);
-    if (_mm_cvtsi128_si32(lane2) & 0xff) != 0 {
+    // PACK_B2 places B2[32] (trailing padding check byte) at byte 0 and B2[0..32] at [32..64].
+    if (_mm_cvtsi128_si32(_mm512_castsi512_si128(p2)) & 0xff) != 0 {
         return Err(crate::Error::InvalidPadding);
     }
+    // Contiguous 64B + 64B stores (zero overlap, zero masked store).
+    let out0 = _mm512_mask_mov_epi32(p0, 0xf000, p1);
+    let out1 = _mm512_mask_mov_epi32(p1, 0xff00, p2);
     unsafe {
-        _mm512_storeu_si512(dst.cast(), p0);
-        _mm512_storeu_si512(dst.add(48).cast(), p1);
-        _mm256_storeu_si256(dst.add(96).cast(), _mm512_castsi512_si256(p2));
+        _mm512_storeu_si512(dst.cast(), out0);
+        _mm512_storeu_si512(dst.add(64).cast(), out1);
     }
     Ok(128)
 }

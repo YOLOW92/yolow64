@@ -296,16 +296,45 @@ x86_global_asm!(
     .endm
 
     // Encode trailing 1..47 input bytes at (%rdi) into (%rsi) with optional
-    // padding (%r9 != 0) via one masked ZMM load + one masked ZMM store (zero
-    // overlapping writes, zero scalar fallback). Advances %rsi by bytes written.
+    // padding (%r9 != 0) using zero masked memory ops when total len >= 64:
+    // loads 64B flush against src_end unmasked, zeroes low `64 - rdx` bytes
+    // in-register (1 cycle), and fuses `+(64 - rdx)` directly into `shuf0`
+    // (`zmm16`) in parallel with the load (zero extra vpermb, zero 750c assist!),
+    // then stores exact 2..=64 bytes via unmasked power-of-2 chunks.
     .macro ENC_VBMI_TAIL_MASKED
+    mov    %rsi, %rax
+    sub    %r8, %rax                     // rax = dst bytes written so far (4 * groups)
+    cmp    $128, %rax                    // >= 128B out => >= 96B in => total len >= 97 >= 64
+    jae    12f
+    cmp    $64, %rax                     // >= 64B out => >= 48B in; total len >= 64 iff rdx >= 16
+    jb     10f
+    cmp    $16, %rdx
+    jb     10f
+12:
+    // Fast path (total len >= 64): single unmasked 64B load flush against src_end,
+    // fused shift into shuf0 (zero extra vpermb!).
+    lea    -64(%rdi, %rdx, 1), %r10
+    vmovdqu64      0(%r10), %zmm0
+    mov    $64, %ecx
+    sub    %edx, %ecx                    // cl = shift = 64 - rdx (17..=63)
+    mov    $-1, %rax
+    shl    %cl, %rax                     // k1 = top `rdx` bits [shift..64)
+    kmovq  %rax, %k1
+    vpbroadcastb   %ecx, %zmm1
+    vpaddb %zmm16, %zmm1, %zmm1          // shifted shuf0: maps [0..rdx) -> [shift..64), rest -> [0..shift)
+    vmovdqu8       %zmm0, %zmm0{{%k1}}{{z}} // zero [0..shift) in 1 cycle
+    vpermb         %zmm0, %zmm1, %zmm0
+    jmp    11f
+10:
+    // Small fallback (total len < 64, e.g. 49..63 raw where rdx in 1..=15).
     mov    $1, %rax
     mov    %rdx, %rcx
     shl    %cl, %rax
     dec    %rax
-    kmovq  %rax, %k1                     // in_mask = (1 << rdx) - 1
+    kmovq  %rax, %k1
     vmovdqu8       0(%rdi), %zmm0{{%k1}}{{z}}
     vpermb         %zmm0, %zmm16, %zmm0
+11:
     vpmultishiftqb %zmm0, %zmm17, %zmm0
     vpermb         %zmm18, %zmm0, %zmm0
     imul   $43691, %rdx, %rax
@@ -323,24 +352,66 @@ x86_global_asm!(
     jz     1f
     lea    4(%rax), %r11                 // total_chars = groups * 4 + 4
 1:
+    cmp    %r10, %r11
+    je     2f
     mov    $64, %rcx
     sub    %r11, %rcx
     mov    $-1, %rax
     shr    %cl, %rax                     // rax = out_mask (exact for 1..=64)
-    kmovq  %rax, %k2
     mov    $64, %rcx
     sub    %r10, %rcx
     mov    $-1, %rdx
     shr    %cl, %rdx                     // rdx = data_mask
-    xor    %rdx, %rax                    // rax = pad_mask (0, 1, or 2 bits)
-    jz     2f
+    xor    %rdx, %rax                    // rax = pad_mask (1 or 2 bits)
     kmovq  %rax, %k3
     mov    $0x3d, %eax                   // '='
     vpbroadcastb %eax, %zmm1
     vmovdqu8 %zmm1, %zmm0{{%k3}}
 2:
-    vmovdqu8 %zmm0, 0(%rsi){{%k2}}
-    add    %r11, %rsi
+    cmp    $64, %r11
+    je     7f
+    test   $32, %r11b
+    jz     3f
+    vmovdqu %ymm0, 0(%rsi)
+    add    $32, %rsi
+    vextracti64x4 $1, %zmm0, %ymm0
+3:
+    test   $16, %r11b
+    jz     4f
+    vmovdqu %xmm0, 0(%rsi)
+    add    $16, %rsi
+    vextracti128 $1, %ymm0, %xmm0
+4:
+    test   $8, %r11b
+    jz     5f
+    vmovq  %xmm0, 0(%rsi)
+    add    $8, %rsi
+    vpsrldq $8, %xmm0, %xmm0
+5:
+    test   $4, %r11b
+    jz     6f
+    vmovd  %xmm0, 0(%rsi)
+    add    $4, %rsi
+    vpsrldq $4, %xmm0, %xmm0
+6:
+    test   $3, %r11b
+    jz     8f
+    vmovd  %xmm0, %eax
+    test   $2, %r11b
+    jz     9f
+    movw   %ax, 0(%rsi)
+    add    $2, %rsi
+    shr    $16, %eax
+9:
+    test   $1, %r11b
+    jz     8f
+    movb   %al, 0(%rsi)
+    inc    %rsi
+    jmp    8f
+7:
+    vmovdqu64 %zmm0, 0(%rsi)
+    add    $64, %rsi
+8:
     .endm
 
     // =========================================================================
@@ -352,28 +423,53 @@ x86_global_asm!(
     mov %rsi, %r10                       // temp save dst_orig
     mov %r8, %r9                         // r9 = padding
     mov %r10, %r8                        // r8 = dst_orig
-    // Load only the 3 core VBMI constants first; medium inputs (< 576B) stay on
-    // a 3-constant 4-load vpermb fast path without touching shuf1..3 or vpermi2b.
+    // Load only the 3 core VBMI constants first; medium inputs (< 576B) and the
+    // 20..160 KiB L1d-writeback Store-Queue pacing band stay on 3 constants.
     vmovdqa64  0(%rcx), %zmm16
     vmovdqa64  64(%rcx), %zmm17
     vmovdqa64  128(%rcx), %zmm18
     cmp $576, %rdx
     jb .Lev_small_rem4
 
-    // Bulk path (>= 576B): load 3-load zero-split permutation tables shuf1..3.
+    // 20 KiB < len <= 160 KiB (working set ~48..373 KiB): Zen 5 L1d dirty
+    // writeback Store-Queue pacing band — single-block loop avoids bursting
+    // 4-8 simultaneous dirty stores into the SQ (+4-13% across 24-160 KiB).
+    cmp $20480, %rdx
+    jbe .Lev_bulk_load
+    cmp $163840, %rdx
+    jbe .Lev_loop1_entry
+
+.Lev_bulk_load:
+    // Bulk path: load 3-load zero-split permutation tables shuf1..3.
     vmovdqa64  192(%rcx), %zmm19
     vmovdqa64  256(%rcx), %zmm20
     vmovdqa64  320(%rcx), %zmm21
 
     // L2/L3 memory-hierarchy regime selection:
-    // - <= 384 KiB:       4x2 ping-pong modulo-scheduled 3-load loop (prefetch-free)
-    // - 384 KiB..1.5 MiB: 3-load 4-block + prefetchw +4096B (L2-exit RFO window)
-    // - > 1.5 MiB:        3-load 4-block without software prefetch (avoids STLB/MAB
-    //                     contention with hardware stream prefetchers)
-    cmp $393216, %rdx
+    // - <= 640 KiB (excl. 20..160 KiB above): 4x2 ping-pong swpipe (prefetch-free)
+    // - 640 KiB..6 MiB: 3-load 4-block + 4x prefetchw +2048B (L3 RFO window)
+    // - > 6 MiB:        3-load 4-block without software prefetch (DRAM-bound if cached)
+    cmp $655360, %rdx
     jbe .Lev_swpipe_entry
-    cmp $1572864, %rdx
-    jbe .Lev_pfw4k_entry
+    cmp $6291456, %rdx
+    ja .Lev_loop4_nopf_entry
+
+    sub $1728, %rdx
+    .p2align 5
+.Lev_loop4_pfw2k:
+    prefetchw 2048(%rsi)
+    prefetchw 2112(%rsi)
+    prefetchw 2176(%rsi)
+    prefetchw 2240(%rsi)
+    ENC_VBMI_4 0, 0, vmovdqu64
+    add $192, %rdi
+    add $256, %rsi
+    sub $192, %rdx
+    ja .Lev_loop4_pfw2k
+    add $1728, %rdx
+    jmp .Lev_swpipe_entry
+
+.Lev_loop4_nopf_entry:
     sub $192, %rdx
     .p2align 5
 .Lev_loop4_nopf:
@@ -385,20 +481,24 @@ x86_global_asm!(
     add $192, %rdx
     jmp .Lev_rem2
 
-.Lev_pfw4k_entry:
-    sub $3840, %rdx
+.Lev_loop1_entry:
+    // len in 20481..=163840; iterate while remaining >= 64 so 64B vmovdqu64
+    // never overreads past src + len. Separate load + vpermb cuts Zen 5 SQ
+    // stalls 10× over fused memory-operand vpermb. Leaves 16..63B for .Lev_tail48.
+    sub $64, %rdx
     .p2align 5
-.Lev_loop4_pfw4k:
-    prefetchw 4096(%rsi)
-    prefetchw 4160(%rsi)
-    prefetchw 4224(%rsi)
-    prefetchw 4288(%rsi)
-    ENC_VBMI_4 0, 0, vmovdqu64
-    add $192, %rdi
-    add $256, %rsi
-    sub $192, %rdx
-    ja .Lev_loop4_pfw4k
-    add $3840, %rdx
+.Lev_loop1_l1exit:
+    vmovdqu64      0(%rdi), %zmm0
+    vpermb         %zmm0, %zmm16, %zmm0
+    vpmultishiftqb %zmm0, %zmm17, %zmm0
+    vpermb         %zmm18, %zmm0, %zmm0
+    vmovdqu64      %zmm0, 0(%rsi)
+    add $48, %rdi
+    add $64, %rsi
+    sub $48, %rdx
+    jae .Lev_loop1_l1exit
+    add $64, %rdx
+    jmp .Lev_tail48
 
 .Lev_swpipe_entry:
     // Need >= 576 bytes (384B loop body + 192B drain) to enter the modulo-scheduled
@@ -439,6 +539,7 @@ x86_global_asm!(
 .Lev_small_rem4:
     cmp $208, %rdx
     jb .Lev_small_192
+.Lev_small_rem4_loop:
     vpermb         0(%rdi), %zmm16, %zmm0
     vpermb         48(%rdi), %zmm16, %zmm1
     vpermb         96(%rdi), %zmm16, %zmm2
@@ -458,17 +559,17 @@ x86_global_asm!(
     add $192, %rdi
     add $256, %rsi
     sub $192, %rdx
-    jmp .Lev_small_rem4
+    cmp $208, %rdx
+    jae .Lev_small_rem4_loop
 
 .Lev_small_192:
     cmp $192, %rdx
     jb .Lev_rem2
-    movabs $0x0000ffffffffffff, %rax
-    kmovq          %rax, %k1
     vpermb         0(%rdi), %zmm16, %zmm0
     vpermb         48(%rdi), %zmm16, %zmm1
     vpermb         96(%rdi), %zmm16, %zmm2
-    vmovdqu8       144(%rdi), %zmm3{{%k1}}{{z}}
+    vmovdqu        144(%rdi), %ymm3
+    vinserti32x4   $2, 176(%rdi), %zmm3, %zmm3
     vpermb         %zmm3, %zmm16, %zmm3
     vpmultishiftqb %zmm0, %zmm17, %zmm0
     vpmultishiftqb %zmm1, %zmm17, %zmm1
@@ -515,9 +616,8 @@ x86_global_asm!(
 .Lev_tail48:
     cmp $48, %rdx
     jb .Lev_tail_masked
-    movabs $0x0000ffffffffffff, %rax
-    kmovq          %rax, %k1
-    vmovdqu8       0(%rdi), %zmm0{{%k1}}{{z}}
+    vmovdqu        0(%rdi), %ymm0
+    vinserti32x4   $2, 32(%rdi), %zmm0, %zmm0
     vpermb         %zmm0, %zmm16, %zmm0
     vpmultishiftqb %zmm0, %zmm17, %zmm0
     vpermb         %zmm18, %zmm0, %zmm0
@@ -548,30 +648,46 @@ x86_global_asm!(
     mov %r8, %r9                         // r9 = padding (preserved across loop!)
     mov %rsi, %r8                        // r8 = dst_orig
     LOAD_VBMI_ENC_CONSTS
-    movabs $0x0000ffffffffffff, %rax
-    kmovq          %rax, %k1
 
-    // Align dst to 64 bytes via masked store of 4, 8, ..., 60 bytes (<= 45B in).
+    // Align dst to 64 bytes via exact unmasked stores of 4, 8, ..., 60 bytes
+    // (<= 45B in; precondition len >= 48 guarantees 48B unmasked load is safe,
+    // zero masked-load/store page-cross penalties).
     mov %rsi, %r11
     neg %r11
     and $63, %r11                        // r11 = peel_out in (0, 4, 8, ..., 60)
     jz .Levnt_aligned
-    vmovdqu8       0(%rdi), %zmm0{{%k1}}{{z}}
+    vmovdqu        0(%rdi), %ymm0
+    vinserti32x4   $2, 32(%rdi), %zmm0, %zmm0
     vpermb         %zmm0, %zmm16, %zmm0
     vpmultishiftqb %zmm0, %zmm17, %zmm0
     vpermb         %zmm18, %zmm0, %zmm0
-    mov $1, %rax
-    mov %r11, %rcx                       // cl = peel_out (4..=60)
-    shl %cl, %rax
-    dec %rax
-    kmovq          %rax, %k2
-    vmovdqu8       %zmm0, 0(%rsi){{%k2}}
     mov %r11, %r10
     shr $2, %r10                         // peel_groups = peel_out / 4
     lea (%r10, %r10, 2), %r10            // peel_in = peel_groups * 3 (<= 45 <= 48)
     add %r10, %rdi
-    add %r11, %rsi
     sub %r10, %rdx
+    test $32, %r11b
+    jz .Levnt_peel_16
+    vmovdqu %ymm0, 0(%rsi)
+    add $32, %rsi
+    vextracti64x4 $1, %zmm0, %ymm0
+.Levnt_peel_16:
+    test $16, %r11b
+    jz .Levnt_peel_8
+    vmovdqu %xmm0, 0(%rsi)
+    add $16, %rsi
+    vextracti128 $1, %ymm0, %xmm0
+.Levnt_peel_8:
+    test $8, %r11b
+    jz .Levnt_peel_4
+    vmovq %xmm0, 0(%rsi)
+    add $8, %rsi
+    vpsrldq $8, %xmm0, %xmm0
+.Levnt_peel_4:
+    test $4, %r11b
+    jz .Levnt_aligned
+    vmovd %xmm0, 0(%rsi)
+    add $4, %rsi
 
 .Levnt_aligned:
     cmp $576, %rdx
@@ -645,7 +761,8 @@ x86_global_asm!(
 .Levnt_tail48:
     cmp $48, %rdx
     jb .Levnt_tail_masked
-    vmovdqu8       0(%rdi), %zmm0{{%k1}}{{z}}
+    vmovdqu        0(%rdi), %ymm0
+    vinserti32x4   $2, 32(%rdi), %zmm0, %zmm0
     vpermb         %zmm0, %zmm16, %zmm0
     vpmultishiftqb %zmm0, %zmm17, %zmm0
     vpermb         %zmm18, %zmm0, %zmm0

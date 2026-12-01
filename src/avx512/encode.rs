@@ -186,6 +186,154 @@ unsafe fn vbmi_encode_vec(bytes: __m512i, shuf: __m512i, ctrl: __m512i, lut: __m
     _mm512_permutexvar_epi8(idx, lut)
 }
 
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn load_12(src: *const u8) -> __m512i {
+    // SAFETY: caller guarantees `src` is readable for 12 bytes.
+    let (lo, hi32) = unsafe {
+        (
+            _mm_loadl_epi64(src.cast()),
+            (src.add(8) as *const i32).read_unaligned(),
+        )
+    };
+    _mm512_zextsi128_si512(_mm_insert_epi32::<2>(lo, hi32))
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn load_24(src: *const u8) -> __m512i {
+    // SAFETY: caller guarantees `src` is readable for 24 bytes.
+    let (lo, hi) = unsafe {
+        (
+            _mm_loadu_si128(src.cast()),
+            _mm_loadl_epi64(src.add(16).cast()),
+        )
+    };
+    _mm512_zextsi256_si512(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi))
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn load_48(src: *const u8) -> __m512i {
+    // SAFETY: caller guarantees `src` is readable for 48 bytes.
+    let (lo, hi) = unsafe {
+        (
+            _mm256_loadu_si256(src.cast()),
+            _mm_loadu_si128(src.add(32).cast()),
+        )
+    };
+    _mm512_inserti32x4::<2>(_mm512_zextsi256_si512(lo), hi)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn store_12(dst: *mut u8, v: __m512i) {
+    let lo = _mm512_castsi512_si128(v);
+    // SAFETY: caller guarantees `dst` is writable for 12 bytes.
+    unsafe {
+        _mm_storel_epi64(dst.cast(), lo);
+        (dst.add(8) as *mut i32).write_unaligned(_mm_extract_epi32::<2>(lo));
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn store_24(dst: *mut u8, v: __m512i) {
+    // SAFETY: caller guarantees `dst` is writable for 24 bytes.
+    unsafe {
+        _mm_storeu_si128(dst.cast(), _mm512_castsi512_si128(v));
+        _mm_storel_epi64(dst.add(16).cast(), _mm512_extracti32x4_epi32::<1>(v));
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn store_44(dst: *mut u8, v: __m512i) {
+    let x2 = _mm512_extracti32x4_epi32::<2>(v);
+    // SAFETY: caller guarantees `dst` is writable for 44 bytes.
+    unsafe {
+        _mm256_storeu_si256(dst.cast(), _mm512_castsi512_si256(v));
+        _mm_storel_epi64(dst.add(32).cast(), x2);
+        (dst.add(40) as *mut i32).write_unaligned(_mm_extract_epi32::<2>(x2));
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn load_sub16(mut src: *const u8, rem: usize) -> __m128i {
+    let mut lo = 0u64;
+    let mut hi = 0u64;
+    let mut has_lo = false;
+    if rem & 8 != 0 {
+        lo = unsafe { (src as *const u64).read_unaligned().to_le() };
+        src = unsafe { src.add(8) };
+        has_lo = true;
+    }
+    let mut tail = 0u64;
+    let mut tshift = 0u32;
+    if rem & 4 != 0 {
+        tail = unsafe { (src as *const u32).read_unaligned().to_le() } as u64;
+        src = unsafe { src.add(4) };
+        tshift = 32;
+    }
+    if rem & 2 != 0 {
+        tail |= (unsafe { (src as *const u16).read_unaligned().to_le() } as u64) << tshift;
+        src = unsafe { src.add(2) };
+        tshift += 16;
+    }
+    if rem & 1 != 0 {
+        tail |= (unsafe { *src } as u64) << tshift;
+    }
+    if has_lo {
+        hi = tail;
+    } else {
+        lo = tail;
+    }
+    _mm_set_epi64x(hi as i64, lo as i64)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn store_up_to_64(mut dst: *mut u8, v: __m512i, n: usize) {
+    if n == 64 {
+        unsafe { _mm512_storeu_si512(dst.cast(), v) };
+        return;
+    }
+    let mut y = _mm512_castsi512_si256(v);
+    if n & 32 != 0 {
+        unsafe { _mm256_storeu_si256(dst.cast(), y) };
+        dst = unsafe { dst.add(32) };
+        y = _mm512_extracti64x4_epi64::<1>(v);
+    }
+    let mut x = _mm256_castsi256_si128(y);
+    if n & 16 != 0 {
+        unsafe { _mm_storeu_si128(dst.cast(), x) };
+        dst = unsafe { dst.add(16) };
+        x = _mm256_extracti128_si256::<1>(y);
+    }
+    if n & 8 != 0 {
+        unsafe { _mm_storel_epi64(dst.cast(), x) };
+        dst = unsafe { dst.add(8) };
+        x = _mm_srli_si128::<8>(x);
+    }
+    if n & 4 != 0 {
+        unsafe { (dst as *mut i32).write_unaligned(_mm_cvtsi128_si32(x)) };
+        dst = unsafe { dst.add(4) };
+        x = _mm_srli_si128::<4>(x);
+    }
+    if n & 3 != 0 {
+        let mut w = _mm_cvtsi128_si32(x) as u32;
+        if n & 2 != 0 {
+            unsafe { (dst as *mut u16).write_unaligned(w as u16) };
+            dst = unsafe { dst.add(2) };
+            w >>= 16;
+        }
+        if n & 1 != 0 {
+            unsafe { *dst = w as u8 };
+        }
+    }
+}
+
 /// Encode 8 bytes -> 12 padded chars via single-ZMM AVX-512 VBMI.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub(crate) unsafe fn encode_8(
@@ -199,7 +347,7 @@ pub(crate) unsafe fn encode_8(
     let bytes = _mm512_zextsi128_si512(unsafe { _mm_loadl_epi64(input.as_ptr().cast()) });
     let res = unsafe { vbmi_encode_vec(bytes, shuf, ctrl, lut) };
     let padded = _mm512_mask_blend_epi8(1u64 << 11, res, _mm512_set1_epi8(b'=' as i8));
-    unsafe { _mm512_mask_storeu_epi8(output.as_mut_ptr().cast(), 0x0fffu64, padded) };
+    unsafe { store_12(output.as_mut_ptr().cast(), padded) };
     12
 }
 
@@ -213,7 +361,7 @@ pub(crate) unsafe fn encode_12(
     debug_assert!(input.len() >= 12);
     debug_assert!(output.len() >= 16);
     let (shuf, ctrl, lut) = unsafe { vbmi_consts(alphabet) };
-    let bytes = unsafe { _mm512_maskz_loadu_epi8(0x0fffu64, input.as_ptr().cast()) };
+    let bytes = unsafe { load_12(input.as_ptr()) };
     let res = unsafe { vbmi_encode_vec(bytes, shuf, ctrl, lut) };
     unsafe { _mm_storeu_si128(output.as_mut_ptr().cast(), _mm512_castsi512_si128(res)) };
     16
@@ -232,7 +380,7 @@ pub(crate) unsafe fn encode_16(
     let bytes = _mm512_zextsi128_si512(unsafe { _mm_loadu_si128(input.as_ptr().cast()) });
     let res = unsafe { vbmi_encode_vec(bytes, shuf, ctrl, lut) };
     let padded = _mm512_mask_blend_epi8(0x00c0_0000u64, res, _mm512_set1_epi8(b'=' as i8));
-    unsafe { _mm512_mask_storeu_epi8(output.as_mut_ptr().cast(), 0x00ff_ffffu64, padded) };
+    unsafe { store_24(output.as_mut_ptr().cast(), padded) };
     24
 }
 
@@ -246,7 +394,7 @@ pub(crate) unsafe fn encode_24(
     debug_assert_eq!(input.len(), 24);
     debug_assert!(output.len() >= 32);
     let (shuf, ctrl, lut) = unsafe { vbmi_consts(alphabet) };
-    let bytes = unsafe { _mm512_maskz_loadu_epi8(0x00ff_ffffu64, input.as_ptr().cast()) };
+    let bytes = unsafe { load_24(input.as_ptr()) };
     let res = unsafe { vbmi_encode_vec(bytes, shuf, ctrl, lut) };
     unsafe { _mm256_storeu_si256(output.as_mut_ptr().cast(), _mm512_castsi512_si256(res)) };
     32
@@ -265,9 +413,7 @@ pub(crate) unsafe fn encode_32(
     let bytes = _mm512_zextsi256_si512(unsafe { _mm256_loadu_si256(input.as_ptr().cast()) });
     let res = unsafe { vbmi_encode_vec(bytes, shuf, ctrl, lut) };
     let padded = _mm512_mask_blend_epi8(1u64 << 43, res, _mm512_set1_epi8(b'=' as i8));
-    unsafe {
-        _mm512_mask_storeu_epi8(output.as_mut_ptr().cast(), (1u64 << 44) - 1, padded);
-    }
+    unsafe { store_44(output.as_mut_ptr().cast(), padded) };
     44
 }
 
@@ -281,7 +427,7 @@ pub(crate) unsafe fn encode_48(
     debug_assert_eq!(input.len(), 48);
     debug_assert!(output.len() >= 64);
     let (shuf, ctrl, lut) = unsafe { vbmi_consts(alphabet) };
-    let bytes = unsafe { _mm512_maskz_loadu_epi8(0x0000_ffff_ffff_ffffu64, input.as_ptr().cast()) };
+    let bytes = unsafe { load_48(input.as_ptr()) };
     let res = unsafe { vbmi_encode_vec(bytes, shuf, ctrl, lut) };
     unsafe { _mm512_storeu_si512(output.as_mut_ptr().cast(), res) };
     64
@@ -298,7 +444,7 @@ pub(crate) unsafe fn encode_64(
     debug_assert!(output.len() >= 88);
     let (shuf, ctrl, lut) = unsafe { vbmi_consts(alphabet) };
     let src = input.as_ptr();
-    let dst = output.as_mut_ptr();
+    let dst = output.as_mut_ptr().cast::<u8>();
     let b0 = unsafe { _mm512_loadu_si512(src.cast()) };
     let b1 = _mm512_zextsi128_si512(unsafe { _mm_loadu_si128(src.add(48).cast()) });
     let r0 = unsafe { vbmi_encode_vec(b0, shuf, ctrl, lut) };
@@ -306,7 +452,7 @@ pub(crate) unsafe fn encode_64(
     let p1 = _mm512_mask_blend_epi8(0x00c0_0000u64, r1, _mm512_set1_epi8(b'=' as i8));
     unsafe {
         _mm512_storeu_si512(dst.cast(), r0);
-        _mm512_mask_storeu_epi8(dst.add(64).cast(), 0x00ff_ffffu64, p1);
+        store_24(dst.add(64), p1);
     }
     88
 }
@@ -324,7 +470,7 @@ pub(crate) unsafe fn encode_96(
     let src = input.as_ptr();
     let dst = output.as_mut_ptr();
     let b0 = unsafe { _mm512_loadu_si512(src.cast()) };
-    let b1 = unsafe { _mm512_maskz_loadu_epi8(0x0000_ffff_ffff_ffffu64, src.add(48).cast()) };
+    let b1 = unsafe { load_48(src.add(48)) };
     let r0 = unsafe { vbmi_encode_vec(b0, shuf, ctrl, lut) };
     let r1 = unsafe { vbmi_encode_vec(b1, shuf, ctrl, lut) };
     unsafe {
@@ -345,7 +491,7 @@ pub(crate) unsafe fn encode_128(
     debug_assert!(output.len() >= 172);
     let (shuf, ctrl, lut) = unsafe { vbmi_consts(alphabet) };
     let src = input.as_ptr();
-    let dst = output.as_mut_ptr();
+    let dst = output.as_mut_ptr().cast::<u8>();
     let b0 = unsafe { _mm512_loadu_si512(src.cast()) };
     let b1 = unsafe { _mm512_loadu_si512(src.add(48).cast()) };
     let b2 = _mm512_zextsi256_si512(unsafe { _mm256_loadu_si256(src.add(96).cast()) });
@@ -356,13 +502,14 @@ pub(crate) unsafe fn encode_128(
     unsafe {
         _mm512_storeu_si512(dst.cast(), r0);
         _mm512_storeu_si512(dst.add(64).cast(), r1);
-        _mm512_mask_storeu_epi8(dst.add(128).cast(), (1u64 << 44) - 1, p2);
+        store_44(dst.add(128), p2);
     }
     172
 }
 
-/// Encode any arbitrary input of `1..=48` bytes in a single masked ZMM pass!
-/// Handles both padded and unpadded output with zero scalar loops.
+/// Encode any arbitrary input of `1..=48` bytes in a single AVX-512 VBMI pass
+/// using exact unmasked sub-vector loads and stores (zero masked memory ops ->
+/// zero 24c/750c 4 KiB page-cross penalties on Zen 5).
 ///
 /// # Safety
 /// AVX-512F, AVX-512BW, AVX-512VL, and AVX-512VBMI must be available,
@@ -377,8 +524,20 @@ pub(crate) unsafe fn encode_up_to_48(
     let n = input.len();
     debug_assert!((1..=48).contains(&n));
     let (shuf, ctrl, lut) = unsafe { vbmi_consts(alphabet) };
-    let in_mask = (1u64 << n) - 1;
-    let bytes = unsafe { _mm512_maskz_loadu_epi8(in_mask, input.as_ptr().cast()) };
+    let src = input.as_ptr();
+    let bytes = if n == 48 {
+        unsafe { load_48(src) }
+    } else if n >= 32 {
+        let lo = unsafe { _mm256_loadu_si256(src.cast()) };
+        let hi = unsafe { load_sub16(src.add(32), n - 32) };
+        _mm512_inserti32x4::<2>(_mm512_zextsi256_si512(lo), hi)
+    } else if n >= 16 {
+        let lo = unsafe { _mm_loadu_si128(src.cast()) };
+        let hi = unsafe { load_sub16(src.add(16), n - 16) };
+        _mm512_zextsi256_si512(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi))
+    } else {
+        _mm512_zextsi128_si512(unsafe { load_sub16(src, n) })
+    };
     let res = unsafe { vbmi_encode_vec(bytes, shuf, ctrl, lut) };
     let full = n / 3 * 4;
     let rem = n % 3;
@@ -388,17 +547,17 @@ pub(crate) unsafe fn encode_up_to_48(
     } else {
         data_chars
     };
-    let out_mask = if total_chars == 64 {
-        u64::MAX
-    } else {
-        (1u64 << total_chars) - 1
-    };
     let final_vec = if total_chars > data_chars {
+        let out_mask = if total_chars == 64 {
+            u64::MAX
+        } else {
+            (1u64 << total_chars) - 1
+        };
         let pad_mask = out_mask ^ ((1u64 << data_chars) - 1);
         _mm512_mask_blend_epi8(pad_mask, res, _mm512_set1_epi8(b'=' as i8))
     } else {
         res
     };
-    unsafe { _mm512_mask_storeu_epi8(output.as_mut_ptr().cast(), out_mask, final_vec) };
+    unsafe { store_up_to_64(output.as_mut_ptr().cast(), final_vec, total_chars) };
     total_chars
 }

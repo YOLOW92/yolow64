@@ -19,7 +19,7 @@
 
 ## Highlights
 
-- **Modulo-Scheduled AVX-512 & AVX2 Kernels (upgraded in 0.5)**: Runtime-dispatched 5-tier x86-64 assembly (`Avx512Vbmi2 > Avx512Vbmi > Avx512Bw > Avx2 > Scalar`) using ping-pong modulo-scheduled software pipelining, overlapping L1/L2 + contiguous L3 AVX-512 VBMI stores, and RFO-aware L2/L3 `prefetchw` gating. On AMD EPYC Zen 5 (v0.5.1): short encode **1.95–2.69 ns** & decode **2.93–3.76 ns** (#1 in all 18/18 sizes), 16 KiB encode **142.2 GB/s** & decode **104.2 GB/s**, 4 MiB decode **42.5 GB/s** (#1 over `simdutf` & `base64-turbo`), and 4-core parallel **252.5 GB/s** encode / **240.4 GB/s** decode at 1 MiB. Details: [`benchmarks/cross-arch.md`](benchmarks/cross-arch.md).
+- **Modulo-Scheduled AVX-512 & AVX2 Kernels (upgraded in 0.5)**: Runtime-dispatched 5-tier x86-64 assembly (`Avx512Vbmi2 > Avx512Vbmi > Avx512Bw > Avx2 > Scalar`) using ping-pong modulo-scheduled software pipelining, zero masked memory loads/stores across all AVX-512 VBMI paths (immune to Zen 5 4 KiB page-boundary stalls), `vmovdqa32 {%k}` contiguous decode packing, L1d-writeback Store-Queue pacing, and RFO-aware L3 `prefetchw` gating. On AMD EPYC Zen 5 (v0.5.2): short encode **1.89–2.61 ns** & decode **2.41–3.70 ns** (#1 in all 18/18 sizes), 768 B decode **74.7 GB/s** (`2.93×` `base64-turbo`), 16 KiB encode **147.0 GB/s** & decode **109.1 GB/s**, 64 KiB decode **90.6 GB/s**, 1 MiB encode/decode **51.9 / 50.9 GB/s**, 4 MiB encode **41.4 GB/s**, and 4-core parallel **252.5 GB/s** encode / **240.4 GB/s** decode at 1 MiB. Details: [`benchmarks/cross-arch.md`](benchmarks/cross-arch.md).
 - **#1 Short Encode & Decode Latency (18 / 18 cells, 8 B – 128 B)**: Pure 128-bit XMM `encode_8`, pinned inline-asm multipliers with zero `black_box` barriers, and dedicated SIMD short decoders rank **#1 across all 9 short encode and 9 short decode sizes** on Intel i7-10700 (short encode **4.16–9.56 ns**, −18% to −33% vs v0.4.0; short decode **3.94–10.24 ns**).
 - **#1 Full-Validation Bulk Decode & 24.7 GB/s Peak AVX2 Encode**: Unified single-call 2×2 software-pipelined AVX2 decode (`yolow64_decode_std_any` / `url_any`) sustains **21.95–22.45 GB/s** across 8 KiB–1 MiB and **18.47 GB/s** at 4 MiB under **100% block and trailing-bit validation** (6-process medians on i7-10700). 4×2 ping-pong software-pipelined AVX2 encode reaches **24.72 GB/s** (8 KiB), **24.61 GB/s** (64 KiB), **23.42 GB/s** (1 MiB), and **19.13 GB/s** (4 MiB, +31% vs v0.4.0).
 - **32/64-Byte Non-Temporal Streaming for Any Decode Alignment**: Modular alignment peeling (`gcd(4, 32/64) = 4` on encode, **Bézout's identity** `gcd(3, 32/64) = 1` on decode) plus `vpermd+vpblendd` 3×32 B NT stores lift i7-10700 warm `decode_streaming` by **+46–62%** (`17.6–19.3 GB/s`) and cold `encode_streaming` to **11.0–12.4 GB/s** (1.51–1.84× cold cached); on Zen 5, cold NT64 streaming reaches **18.8–22.1 GB/s** (1.76–2.30× cold cached).
@@ -101,20 +101,22 @@ fn main() -> Result<(), yolow64::Error> {
 
 ## Performance
 
-### AVX-512 and other CPUs (v0.5.1)
+### AVX-512 and other CPUs (v0.5.2)
 
 Strict encode / decode 3-process medians in GB/s on AMD EPYC Zen 5 (InstaBox VM, AVX-512 VBMI/VBMI2), one core: `yolow64` / `base64-turbo` / `simdutf`. Higher is better; the bold value is the fastest.
 
 | Input | Encode | Decode |
 |---:|---|---|
-| **1536 B** | **123.2** / 80.3 / 81.3 | **70.2** / 37.7 / 36.4 |
-| **8 KiB** | **139.7** / 120.5 / 97.2 | **102.4** / 80.5 / 50.9 |
-| **16 KiB** | **142.2** / 130.5 / 112.7 | **104.2** / 83.5 / 55.4 |
-| **256 KiB** | **88.5** / 86.9 / **88.5** | **92.3** / 80.6 / 56.1 |
-| **1 MiB** | **46.1** / 41.5 / 44.4 | **46.5** / 41.9 / 42.6 |
-| **4 MiB** | **35.1** / 31.7 / 24.6 | **42.5** / 36.3 / 40.0 |
+| **768 B** | **94.9** / 67.4 / 86.4 | **74.7** / 25.5 / 26.0 |
+| **1536 B** | **131.2** / 81.6 / 82.0 | **92.5** / 40.6 / 37.7 |
+| **8 KiB** | **141.3** / 125.6 / 99.4 | **105.6** / 84.3 / 53.3 |
+| **16 KiB** | **147.0** / 136.4 / 120.1 | **109.1** / 87.5 / 58.0 |
+| **64 KiB** | 79.4 / 76.9 / **79.5** | **90.6** / 82.0 / 61.1 |
+| **256 KiB** | **94.9** / 93.2 / 94.3 | **100.7** / 88.2 / 60.1 |
+| **1 MiB** | **51.9** / 42.6 / 47.4 | **50.9** / 43.5 / 46.3 |
+| **4 MiB** | **41.4** / 34.1 / 29.9 | 41.5 / 42.4 / **42.8** |
 
-On this same Zen 5 host (v0.5.1): short encode **1.95–2.69 ns** and short decode **2.93–3.76 ns** (#1 in all 18/18 sizes); CRLF MIME-76 decode **43.8–57.3 GB/s** (4 KiB–64 KiB, 2.3–3.0× `simdutf`). 4-core parallel (measured on v0.5.0, same host): **252.5 GB/s** encode / **240.4 GB/s** decode at 1 MiB and **74.7 GB/s** decode at 16 MiB (4T NT64). Skylake-SP (BW tier, v0.4.0) and Zen 3 (AVX2, v0.4.0) measurements are in [`benchmarks/cross-arch.md`](benchmarks/cross-arch.md).
+On this same Zen 5 host (v0.5.2): short encode **1.89–2.61 ns** and short decode **2.41–3.70 ns** (#1 in all 18/18 sizes); CRLF MIME-76 decode **11.5–58.3 GB/s** (256 B–4 MiB, #1 in all 5/5 sizes, up to 2.93× `simdutf`). 4-core parallel (measured on v0.5.0, same host): **252.5 GB/s** encode / **240.4 GB/s** decode at 1 MiB and **74.7 GB/s** decode at 16 MiB (4T NT64). Skylake-SP (BW tier, v0.4.0) and Zen 3 (AVX2, v0.4.0) measurements are in [`benchmarks/cross-arch.md`](benchmarks/cross-arch.md).
 
 ### Intel i7-10700 (AVX2) benchmarks, measured on v0.5.0
 
